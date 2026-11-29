@@ -19,12 +19,13 @@ _STATUS = {
 
 
 class APIError(Exception):
-    def __init__(self, code: str, message: str, details=None):
+    def __init__(self, code: str, message: str, details=None, *, headers=()):
         super().__init__(message)
         self.code = code
         self.message = message
         self.details = dict(details or {})
         self.status = _STATUS[code]
+        self.headers = list(headers)
 
 
 def json_response(start_response, status: int, body, headers=()):
@@ -56,12 +57,19 @@ class ErrorMiddleware:
         try:
             # Материализация также перехватывает исключение при итерации ответа.
             response = self.application(environ, capture)
-            chunks = list(response)
+            try:
+                chunks = list(response)
+            finally:
+                if hasattr(response, "close"):
+                    response.close()
             if "status" not in pending:
                 raise RuntimeError("Приложение не начало HTTP-ответ")
         except Exception as error:
             if isinstance(error, ToolError) and error.code in ("invalid_params", "unknown_operation"):
-                error = APIError(error.code, error.message, error.details)
+                details = dict(error.details)
+                if isinstance(details.get("allowed"), (tuple, list)):
+                    details["allowed"] = {"values": list(details["allowed"])}
+                error = APIError(error.code, error.message, details)
             elif isinstance(error, InvalidTransition):
                 error = APIError("job_state_conflict", error.message, {
                     "job_id": error.details["job_id"], "current_state": error.details["from_state"],
@@ -72,10 +80,7 @@ class ErrorMiddleware:
             return json_response(start_response, error.status, {"error": {
                 "code": error.code, "message": error.message,
                 "details": error.details, "correlation_id": correlation,
-            }}, [("X-Correlation-ID", correlation)])
-        finally:
-            if response is not None and hasattr(response, "close"):
-                response.close()
+            }}, [*error.headers, ("X-Correlation-ID", correlation)])
         headers = [(name, value) for name, value in pending["headers"] if name.lower() != "x-correlation-id"]
         start_response(pending["status"], [*headers, ("X-Correlation-ID", correlation)])
         return chunks
