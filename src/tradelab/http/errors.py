@@ -29,7 +29,7 @@ class APIError(Exception):
 
 
 def json_response(start_response, status: int, body, headers=()):
-    encoded = json.dumps(body, ensure_ascii=False, allow_nan=False, default=dict).encode("utf-8")
+    encoded = json.dumps(body, ensure_ascii=True, allow_nan=False, default=dict).encode("utf-8")
     start_response(f"{status} {HTTPStatus(status).phrase}", [
         ("Content-Type", "application/json"), ("Content-Length", str(len(encoded))), *headers,
     ])

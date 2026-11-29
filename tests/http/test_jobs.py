@@ -125,6 +125,8 @@ def test_other_client_and_missing_job_have_identical_error(setup, send_request):
     ("change", "status", "code"),
     [
         ({"ticker": None}, 422, "invalid_params"),
+        ({"ticker": "\ud800"}, 422, "invalid_params"),
+        ({"\ud800": 1}, 422, "invalid_params"),
         ({"strategy": "missing"}, 422, "unknown_operation"),
         ({"period": {"start": "2024-01-01", "end": "2023-01-01"}}, 422, "invalid_params"),
         ({"params": {"extra": 1}}, 422, "invalid_params"),
@@ -205,12 +207,41 @@ def test_replay_uses_canonical_json_and_client_scoped_key(setup, send_request):
 def test_expired_key_creates_new_job_and_preserves_old_ownership(setup, send_request):
     gateway, _, body = setup
     first = send_create(send_request, gateway, body)
+    first_id = json.loads(first["body"])["id"]
+    created_at = datetime.fromisoformat(json.loads(first["body"])["created_at"])
     with sqlite3.connect(gateway.database) as connection:
+        expires_at = connection.execute("SELECT expires_at FROM job_keys").fetchone()[0]
+        assert expires_at == int(created_at.timestamp()) + 86400
         connection.execute("UPDATE job_keys SET expires_at=0")
+
     second = send_create(send_request, gateway, body)
+
     assert second["status"] == 202
     assert second["headers"]["Location"] != first["headers"]["Location"]
+    second_id = json.loads(second["body"])["id"]
+    assert "idempotency_key" not in json.loads(first["body"])
+    assert "idempotency_key" not in json.loads(second["body"])
     assert send_request(create_app(gateway, KEYS), first["headers"]["Location"], headers=HEADERS)["status"] == 200
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute(
+            "SELECT job_id, idempotency_key FROM job_creation_keys ORDER BY rowid"
+        ).fetchall() == [(first_id, "test-key"), (second_id, "test-key")]
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 1
+
+
+def test_purge_expired_keys_preserves_live_keys_jobs_and_diagnostic_keys(setup, send_request):
+    gateway, _, body = setup
+    for key in ("expired-one", "expired-two", "live"):
+        assert send_create(send_request, gateway, body, key=key)["status"] == 202
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute("UPDATE job_keys SET expires_at=0 WHERE idempotency_key LIKE 'expired-%'")
+
+    assert gateway.purge_expired_keys() == 2
+
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT idempotency_key FROM job_keys").fetchall() == [("live",)]
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 3
+        assert connection.execute("SELECT count(*) FROM job_creation_keys").fetchone()[0] == 3
 
 
 def test_replay_at_active_limit_succeeds_before_catalog_validation(setup, send_request):
@@ -222,6 +253,27 @@ def test_replay_at_active_limit_succeeds_before_catalog_validation(setup, send_r
     gateway.registry._tools.clear()
     replay = send_create(send_request, gateway, body, key="0")
     assert replay["status"] == 200
+
+
+def test_concurrent_replay_creates_only_twentieth_active_job(setup, send_request):
+    gateway, _, body = setup
+    for index in range(19):
+        assert send_create(send_request, gateway, body, key=str(index))["status"] == 202
+    barrier = Barrier(2)
+
+    def create(_):
+        barrier.wait(timeout=5)
+        connection = JobGateway(gateway.database, gateway.registry, gateway.instruments)
+        return send_create(send_request, connection, body)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(create, range(2)))
+
+    assert sorted(item["status"] for item in results) == [200, 202]
+    assert len({json.loads(item["body"])["id"] for item in results}) == 1
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 20
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 20
 
 
 @pytest.mark.parametrize(
@@ -317,6 +369,7 @@ def test_sql_failure_while_saving_key_rolls_back_job_and_owner(setup, send_reque
     with sqlite3.connect(gateway.database) as connection:
         assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
         assert connection.execute("SELECT count(*) FROM job_access").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_creation_keys").fetchone()[0] == 0
         assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 0
         connection.execute("DROP TRIGGER key_failure")
     assert send_create(send_request, gateway, body)["status"] == 202
