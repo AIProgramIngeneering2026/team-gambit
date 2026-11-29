@@ -11,6 +11,7 @@ from wsgiref.simple_server import make_server
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 import yaml
+from unittest.mock import Mock, call
 
 from tradelab.domain.backtest import BacktestEngine, InstrumentMetadata, MarketSnapshot
 from tradelab.domain.dispatcher import Dispatcher
@@ -21,6 +22,7 @@ from tradelab.domain.job_runner import JobRunner
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
 from tradelab.http.app import create_app
+from tradelab.http.__main__ import KEY_CLEANUP_INTERVAL_SECONDS, purge_expired_keys_hourly
 from tradelab.http.jobs import JobGateway
 from tradelab.storage.migrate import migrate
 
@@ -125,6 +127,8 @@ def test_other_client_and_missing_job_have_identical_error(setup, send_request):
     ("change", "status", "code"),
     [
         ({"ticker": None}, 422, "invalid_params"),
+        ({"ticker": "\ud800"}, 422, "invalid_params"),
+        ({"\ud800": 1}, 422, "invalid_params"),
         ({"strategy": "missing"}, 422, "unknown_operation"),
         ({"period": {"start": "2024-01-01", "end": "2023-01-01"}}, 422, "invalid_params"),
         ({"params": {"extra": 1}}, 422, "invalid_params"),
@@ -184,15 +188,62 @@ def test_concurrent_requests_and_conflicting_key(setup, send_request):
     assert_schema(conflict, "Error")
 
 
+def test_replay_uses_canonical_json_and_client_scoped_key(setup, send_request):
+    gateway, _, body = setup
+    first = send_create(send_request, gateway, body)
+    reordered = {"period": body["period"], "strategy": body["strategy"], "ticker": body["ticker"]}
+
+    replayed = send_create(send_request, gateway, reordered)
+    other_client = send_create(send_request, gateway, body, api_key="test-two")
+
+    assert first["status"] == 202
+    assert replayed["status"] == 200
+    assert json.loads(replayed["body"])["id"] == json.loads(first["body"])["id"]
+    assert other_client["status"] == 202
+    assert json.loads(other_client["body"])["id"] != json.loads(first["body"])["id"]
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 2
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 2
+
+
 def test_expired_key_creates_new_job_and_preserves_old_ownership(setup, send_request):
     gateway, _, body = setup
     first = send_create(send_request, gateway, body)
+    first_id = json.loads(first["body"])["id"]
+    created_at = datetime.fromisoformat(json.loads(first["body"])["created_at"])
     with sqlite3.connect(gateway.database) as connection:
+        expires_at = connection.execute("SELECT expires_at FROM job_keys").fetchone()[0]
+        assert expires_at == int(created_at.timestamp()) + 86400
         connection.execute("UPDATE job_keys SET expires_at=0")
+
     second = send_create(send_request, gateway, body)
+
     assert second["status"] == 202
     assert second["headers"]["Location"] != first["headers"]["Location"]
+    second_id = json.loads(second["body"])["id"]
+    assert "idempotency_key" not in json.loads(first["body"])
+    assert "idempotency_key" not in json.loads(second["body"])
     assert send_request(create_app(gateway, KEYS), first["headers"]["Location"], headers=HEADERS)["status"] == 200
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute(
+            "SELECT job_id, idempotency_key FROM job_creation_keys ORDER BY rowid"
+        ).fetchall() == [(first_id, "test-key"), (second_id, "test-key")]
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 1
+
+
+def test_purge_expired_keys_preserves_live_keys_jobs_and_diagnostic_keys(setup, send_request):
+    gateway, _, body = setup
+    for key in ("expired-one", "expired-two", "live"):
+        assert send_create(send_request, gateway, body, key=key)["status"] == 202
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute("UPDATE job_keys SET expires_at=0 WHERE idempotency_key LIKE 'expired-%'")
+
+    assert gateway.purge_expired_keys() == 2
+
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT idempotency_key FROM job_keys").fetchall() == [("live",)]
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 3
+        assert connection.execute("SELECT count(*) FROM job_creation_keys").fetchone()[0] == 3
 
 
 def test_replay_at_active_limit_succeeds_before_catalog_validation(setup, send_request):
@@ -204,6 +255,27 @@ def test_replay_at_active_limit_succeeds_before_catalog_validation(setup, send_r
     gateway.registry._tools.clear()
     replay = send_create(send_request, gateway, body, key="0")
     assert replay["status"] == 200
+
+
+def test_concurrent_replay_creates_only_twentieth_active_job(setup, send_request):
+    gateway, _, body = setup
+    for index in range(19):
+        assert send_create(send_request, gateway, body, key=str(index))["status"] == 202
+    barrier = Barrier(2)
+
+    def create(_):
+        barrier.wait(timeout=5)
+        connection = JobGateway(gateway.database, gateway.registry, gateway.instruments)
+        return send_create(send_request, connection, body)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(create, range(2)))
+
+    assert sorted(item["status"] for item in results) == [200, 202]
+    assert len({json.loads(item["body"])["id"] for item in results}) == 1
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 20
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 20
 
 
 @pytest.mark.parametrize(
@@ -281,3 +353,76 @@ def test_sql_failure_while_linking_owner_rolls_back_job_and_key(setup, send_requ
         assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 0
         connection.execute("DROP TRIGGER owner_failure")
     assert send_create(send_request, gateway, body)["status"] == 202
+
+
+def test_sql_failure_while_saving_key_rolls_back_job_and_owner(setup, send_request):
+    gateway, _, body = setup
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute(
+            "CREATE TRIGGER key_failure BEFORE INSERT ON job_keys "
+            "BEGIN SELECT RAISE(ABORT, 'private key failure'); END"
+        )
+
+    response = send_create(send_request, gateway, body)
+
+    assert response["status"] == 500
+    assert_schema(response, "Error")
+    assert b"private" not in response["body"]
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_access").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_creation_keys").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 0
+        connection.execute("DROP TRIGGER key_failure")
+    assert send_create(send_request, gateway, body)["status"] == 202
+
+
+@pytest.mark.parametrize("schema_version", [3, 4])
+def test_upgrade_preserves_legacy_keys_before_cleanup(setup, send_request, schema_version):
+    gateway, _, body = setup
+    first = send_create(send_request, gateway, body, key="expired-legacy")
+    second = send_create(send_request, gateway, body, key="live-legacy")
+    first_id = json.loads(first["body"])["id"]
+    second_id = json.loads(second["body"])["id"]
+    connection = sqlite3.connect(gateway.database)
+    try:
+        with connection:
+            connection.execute("UPDATE job_keys SET expires_at=0 WHERE job_id=?", (first_id,))
+            connection.execute("DELETE FROM job_creation_keys")
+            connection.execute("DELETE FROM schema_migrations WHERE version='005_backfill_creation_keys.sql'")
+            if schema_version == 3:
+                connection.execute("DROP TABLE job_creation_keys")
+                connection.execute("DELETE FROM schema_migrations WHERE version='004_job_creation_keys.sql'")
+    finally:
+        connection.close()
+
+    migrate(gateway.database)
+    migrate(gateway.database)
+    assert gateway.purge_expired_keys() == 1
+
+    connection = sqlite3.connect(gateway.database)
+    try:
+        assert set(connection.execute("SELECT job_id, idempotency_key FROM job_creation_keys")) == {
+            (first_id, "expired-legacy"), (second_id, "live-legacy"),
+        }
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 2
+        assert connection.execute("SELECT idempotency_key FROM job_keys").fetchall() == [("live-legacy",)]
+    finally:
+        connection.close()
+    assert gateway.get_owned("client-one", first_id).id == first_id
+    replay = send_create(send_request, gateway, body, key="live-legacy")
+    assert replay["status"] == 200
+    assert json.loads(replay["body"])["id"] == second_id
+
+
+def test_cleanup_retries_after_transient_sqlite_error(caplog):
+    gateway = Mock()
+    gateway.purge_expired_keys.side_effect = [sqlite3.OperationalError("database is locked"), 0]
+    stop = Mock()
+    stop.wait.side_effect = [False, True]
+
+    purge_expired_keys_hourly(gateway, stop)
+
+    assert gateway.purge_expired_keys.call_count == 2
+    assert stop.wait.call_args_list == [call(KEY_CLEANUP_INTERVAL_SECONDS)] * 2
+    assert "database is locked" in caplog.text
