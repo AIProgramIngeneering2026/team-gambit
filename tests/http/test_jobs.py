@@ -11,6 +11,7 @@ from wsgiref.simple_server import make_server
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 import yaml
+from unittest.mock import Mock, call
 
 from tradelab.domain.backtest import BacktestEngine, InstrumentMetadata, MarketSnapshot
 from tradelab.domain.dispatcher import Dispatcher
@@ -21,6 +22,7 @@ from tradelab.domain.job_runner import JobRunner
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
 from tradelab.http.app import create_app
+from tradelab.http.__main__ import KEY_CLEANUP_INTERVAL_SECONDS, purge_expired_keys_hourly
 from tradelab.http.jobs import JobGateway
 from tradelab.storage.migrate import migrate
 
@@ -373,3 +375,54 @@ def test_sql_failure_while_saving_key_rolls_back_job_and_owner(setup, send_reque
         assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 0
         connection.execute("DROP TRIGGER key_failure")
     assert send_create(send_request, gateway, body)["status"] == 202
+
+
+@pytest.mark.parametrize("schema_version", [3, 4])
+def test_upgrade_preserves_legacy_keys_before_cleanup(setup, send_request, schema_version):
+    gateway, _, body = setup
+    first = send_create(send_request, gateway, body, key="expired-legacy")
+    second = send_create(send_request, gateway, body, key="live-legacy")
+    first_id = json.loads(first["body"])["id"]
+    second_id = json.loads(second["body"])["id"]
+    connection = sqlite3.connect(gateway.database)
+    try:
+        with connection:
+            connection.execute("UPDATE job_keys SET expires_at=0 WHERE job_id=?", (first_id,))
+            connection.execute("DELETE FROM job_creation_keys")
+            connection.execute("DELETE FROM schema_migrations WHERE version='005_backfill_creation_keys.sql'")
+            if schema_version == 3:
+                connection.execute("DROP TABLE job_creation_keys")
+                connection.execute("DELETE FROM schema_migrations WHERE version='004_job_creation_keys.sql'")
+    finally:
+        connection.close()
+
+    migrate(gateway.database)
+    migrate(gateway.database)
+    assert gateway.purge_expired_keys() == 1
+
+    connection = sqlite3.connect(gateway.database)
+    try:
+        assert set(connection.execute("SELECT job_id, idempotency_key FROM job_creation_keys")) == {
+            (first_id, "expired-legacy"), (second_id, "live-legacy"),
+        }
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 2
+        assert connection.execute("SELECT idempotency_key FROM job_keys").fetchall() == [("live-legacy",)]
+    finally:
+        connection.close()
+    assert gateway.get_owned("client-one", first_id).id == first_id
+    replay = send_create(send_request, gateway, body, key="live-legacy")
+    assert replay["status"] == 200
+    assert json.loads(replay["body"])["id"] == second_id
+
+
+def test_cleanup_retries_after_transient_sqlite_error(caplog):
+    gateway = Mock()
+    gateway.purge_expired_keys.side_effect = [sqlite3.OperationalError("database is locked"), 0]
+    stop = Mock()
+    stop.wait.side_effect = [False, True]
+
+    purge_expired_keys_hourly(gateway, stop)
+
+    assert gateway.purge_expired_keys.call_count == 2
+    assert stop.wait.call_args_list == [call(KEY_CLEANUP_INTERVAL_SECONDS)] * 2
+    assert "database is locked" in caplog.text

@@ -1,6 +1,8 @@
 import argparse
 import json
+import logging
 import os
+import sqlite3
 from threading import Event, Thread
 from wsgiref.simple_server import make_server
 
@@ -12,11 +14,15 @@ from .app import create_app
 from .jobs import JobGateway
 
 KEY_CLEANUP_INTERVAL_SECONDS = 3600
+logger = logging.getLogger(__name__)
 
 
 def purge_expired_keys_hourly(gateway, stop):
     while True:
-        gateway.purge_expired_keys()
+        try:
+            gateway.purge_expired_keys()
+        except sqlite3.Error:
+            logger.exception("Ошибка очистки ключей; следующая попытка через час")
         if stop.wait(KEY_CLEANUP_INTERVAL_SECONDS):
             return
 
