@@ -70,7 +70,7 @@ uv run python -m tradelab.http --database jobs.sqlite3 --host 127.0.0.1 --port 8
 
 API сохраняет Job в очереди. Исполнение выполняет существующий `JobRunner` с `JobLifecycle(SQLiteJobRepository("jobs.sqlite3"))` в процессе worker. Для сборки приложения из Python доступны `create_app(gateway, api_keys)` и `JobGateway(database, registry, instruments, snapshots)`. Каталог `snapshots` связывает идентификаторы с подготовленными `MarketSnapshot` для запроса с явным `snapshot_id`.
 
-Проверка `uv run pytest -q tests/http` включает прохождение реального JobRunner, перезапуск хранилища, изоляцию клиентов и валидацию ответов по JSON Schema из OpenAPI. Полная команда перед PR — `scripts/harness/check.sh`.
+Проверка `uv run pytest -q tests/http` включает прохождение реального JobRunner, перезапуск хранилища, изоляцию клиентов и валидацию ответов по JSON Schema из OpenAPI. Сквозная проверка `uv run pytest -q tests/integration/test_http_api.py` создаёт временную базу миграциями, дважды запускает HTTP-сервер отдельным процессом и проверяет состояние, результат, ключ идемпотентности и формат ошибок после перезапуска; настройка чистого состояния не требуется. Полная команда перед PR — `scripts/harness/check.sh`.
 
 ## Команда
 
