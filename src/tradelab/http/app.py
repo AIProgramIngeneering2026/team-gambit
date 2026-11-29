@@ -1,0 +1,104 @@
+import json
+import re
+from uuid import UUID
+
+from tradelab.domain.job import JobState
+
+from .documents import job_document, result_document
+from .errors import APIError, ErrorMiddleware, json_response
+
+
+def _bad_constant(value):
+    raise ValueError("Неверное JSON-число")
+
+
+def _object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Повтор ключа JSON")
+        result[key] = value
+    return result
+
+
+class JobApplication:
+    def __init__(self, gateway, api_keys):
+        self.gateway = gateway
+        self.api_keys = dict(api_keys)
+        if not self.api_keys or any(not key or not value for key, value in self.api_keys.items()):
+            raise ValueError("Нужны ключи API и идентификаторы клиентов")
+
+    def __call__(self, environ, start_response):
+        client = self.api_keys.get(environ.get("HTTP_X_API_KEY", ""))
+        if client is None:
+            raise APIError("unauthorized", "Неверный или отсутствующий ключ клиента")
+        method, path = environ["REQUEST_METHOD"], environ["PATH_INFO"]
+        if path == "/jobs":
+            if method != "POST":
+                raise APIError("method_not_allowed", "Метод не поддерживается")
+            return self._create(environ, start_response, client)
+        match = re.fullmatch(r"/jobs/([^/]+)(/result)?", path)
+        if match is None:
+            raise APIError("not_found", "Путь не найден")
+        if method != "GET":
+            raise APIError("method_not_allowed", "Метод не поддерживается")
+        job_id = match[1]
+        try:
+            UUID(job_id)
+        except ValueError:
+            raise APIError("job_not_found", "Задание не найдено") from None
+        job = self.gateway.get_owned(client, job_id)
+        if match[2] is None:
+            return json_response(start_response, 200, job_document(job))
+        if job.state in (JobState.CREATED, JobState.QUEUED, JobState.RUNNING):
+            raise APIError("result_not_ready", "Результат ещё не готов", {"reason": "job_not_finished"})
+        if job.state is not JobState.COMPLETED:
+            raise APIError("result_not_available", "Результат недоступен", {"current_state": job.state.value})
+        return json_response(start_response, 200, result_document(job))
+
+    def _create(self, environ, start_response, client):
+        try:
+            length = int(environ.get("CONTENT_LENGTH") or "0")
+        except ValueError:
+            raise APIError("malformed_request", "Неверный размер тела") from None
+        if length < 0:
+            raise APIError("malformed_request", "Неверный размер тела")
+        if length > 65536:
+            raise APIError("payload_too_large", "Тело запроса превышает 64 КиБ", {"reason": "too_large"})
+        if environ.get("CONTENT_TYPE", "").split(";")[0].strip().lower() != "application/json":
+            raise APIError("malformed_request", "Нужен Content-Type application/json")
+        try:
+            raw = environ["wsgi.input"].read(length)
+            if len(raw) != length:
+                raise ValueError("Неполное тело запроса")
+            body = json.loads(raw.decode("utf-8"), parse_constant=_bad_constant, object_pairs_hook=_object)
+            if not isinstance(body, dict):
+                raise ValueError("Нужен JSON-объект")
+        except (ValueError, UnicodeError, RecursionError):
+            raise APIError("malformed_request", "Тело должно быть корректным JSON-объектом") from None
+        key = environ.get("HTTP_IDEMPOTENCY_KEY")
+        if key is None:
+            raise APIError(
+                "missing_idempotency_key",
+                "Заголовок Idempotency-Key обязателен",
+                {
+                    "field": "Idempotency-Key",
+                    "reason": "required",
+                },
+            )
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", key) is None:
+            raise APIError(
+                "invalid_idempotency_key",
+                "Неверный Idempotency-Key",
+                {
+                    "field": "Idempotency-Key",
+                    "reason": "invalid_format",
+                },
+            )
+        job, replayed = self.gateway.create(client, key, body)
+        headers = [("Idempotent-Replayed", "true")] if replayed else [("Location", f"/jobs/{job.id}")]
+        return json_response(start_response, 200 if replayed else 202, job_document(job), headers)
+
+
+def create_app(gateway, api_keys):
+    return ErrorMiddleware(JobApplication(gateway, api_keys))
