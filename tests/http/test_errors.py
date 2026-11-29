@@ -50,3 +50,33 @@ def test_exception_during_response_iteration_returns_single_error(send_request):
     response = send_request(ErrorMiddleware(app))
     assert response["status"] == 500
     assert json.loads(response["body"])["error"]["code"] == "internal_error"
+
+
+def test_unknown_strategy_allowed_names_follow_openapi(send_request):
+    def app(environ, start):
+        raise ToolError("unknown_operation", "Нет стратегии", "strategy", "not_found",
+                        allowed=("buy_and_hold", "sma_crossover"))
+
+    response = send_request(ErrorMiddleware(app))
+    assert response["status"] == 422
+    assert json.loads(response["body"])["error"]["details"]["allowed"] == {
+        "values": ["buy_and_hold", "sma_crossover"],
+    }
+
+
+def test_response_close_failure_uses_the_same_error_format(send_request):
+    class Response:
+        def __iter__(self):
+            return iter([b"partial"])
+
+        def close(self):
+            raise RuntimeError("SELECT private SQL")
+
+    def app(environ, start):
+        start("200 OK", [])
+        return Response()
+
+    response = send_request(ErrorMiddleware(app))
+    assert response["status"] == 500
+    assert json.loads(response["body"])["error"]["code"] == "internal_error"
+    assert b"SELECT" not in response["body"]
