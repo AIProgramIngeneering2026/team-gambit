@@ -24,7 +24,7 @@ class JobGateway(SQLiteJobRepository):
 
     def create(self, client_id, key, body):
         canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
-        fingerprint = sha256(("POST /jobs\n" + canonical).encode("utf-8")).hexdigest()
+        fingerprint = sha256(("POST /jobs\n" + canonical).encode("utf-8", errors="surrogatepass")).hexdigest()
         with self._connection() as connection:
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute("BEGIN IMMEDIATE")
@@ -80,10 +80,17 @@ class JobGateway(SQLiteJobRepository):
             )
             connection.execute("INSERT INTO jobs (id,payload) VALUES (?,?)", (job.id, dump_job(job)))
             connection.execute("INSERT INTO job_access VALUES (?,?)", (job.id, client_id))
+            connection.execute("INSERT INTO job_creation_keys VALUES (?,?)", (job.id, key))
             connection.execute(
                 "INSERT INTO job_keys VALUES (?,?,?,?,?)", (job.id, client_id, key, fingerprint, now + 86400)
             )
             return job, False
+
+    def purge_expired_keys(self):
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            now = connection.execute("SELECT unixepoch()").fetchone()[0]
+            return connection.execute("DELETE FROM job_keys WHERE expires_at<=?", (now,)).rowcount
 
     def get_owned(self, client_id, job_id):
         with self._connection() as connection:

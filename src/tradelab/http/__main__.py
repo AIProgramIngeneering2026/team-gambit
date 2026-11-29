@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+from threading import Event, Thread
 from wsgiref.simple_server import make_server
 
 from tradelab.domain.instrument_catalog import InMemoryInstrumentCatalog
@@ -9,6 +10,15 @@ from tradelab.domain.strategies import register_builtin_strategies
 
 from .app import create_app
 from .jobs import JobGateway
+
+KEY_CLEANUP_INTERVAL_SECONDS = 3600
+
+
+def purge_expired_keys_hourly(gateway, stop):
+    while True:
+        gateway.purge_expired_keys()
+        if stop.wait(KEY_CLEANUP_INTERVAL_SECONDS):
+            return
 
 
 def main():
@@ -26,8 +36,15 @@ def main():
     register_builtin_strategies(registry)
     tickers = os.environ.get("TRADELAB_TICKERS", "EXMPL").split(",")
     gateway = JobGateway(arguments.database, registry, InMemoryInstrumentCatalog(set(tickers)))
-    with make_server(arguments.host, arguments.port, create_app(gateway, keys)) as server:
-        server.serve_forever()
+    stop = Event()
+    cleaner = Thread(target=purge_expired_keys_hourly, args=(gateway, stop), daemon=True)
+    cleaner.start()
+    try:
+        with make_server(arguments.host, arguments.port, create_app(gateway, keys)) as server:
+            server.serve_forever()
+    finally:
+        stop.set()
+        cleaner.join(timeout=1)
 
 
 if __name__ == "__main__":
