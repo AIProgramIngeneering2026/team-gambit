@@ -57,6 +57,21 @@ uv run python -m tradelab.storage.migrate jobs.sqlite3
 uv run pytest -q tests/integration/test_sqlite_repository.py
 ```
 
+## HTTP API заданий
+
+Сначала примените миграции командой `uv run python -m tradelab.storage.migrate jobs.sqlite3`.
+Задайте `TRADELAB_API_KEYS` JSON-объектом, где ключ — секрет клиента, значение — стабильный идентификатор клиента. Переменная `TRADELAB_TICKERS` содержит поддерживаемые тикеры через запятую, по умолчанию `EXMPL`. Затем запустите
+
+```bash
+uv run python -m tradelab.http --database jobs.sqlite3 --host 127.0.0.1 --port 8000
+```
+
+`POST /jobs` принимает запрос по [OpenAPI](docs/api/openapi.yaml) с заголовками `X-API-Key`, `Content-Type: application/json` и `Idempotency-Key`. Ответ `202` содержит Job и заголовок `Location`. `GET /jobs/{id}` возвращает состояние и историю, `GET /jobs/{id}/result` — завершённый результат. Повтор создания в течение 24 часов возвращает тот же Job с кодом `200`, другой запрос с занятым ключом даёт `409`. Владелец, ключ и Job фиксируются одной транзакцией SQLite.
+
+API сохраняет Job в очереди. Исполнение выполняет существующий `JobRunner` с `JobLifecycle(SQLiteJobRepository("jobs.sqlite3"))` в процессе worker. Для сборки приложения из Python доступны `create_app(gateway, api_keys)` и `JobGateway(database, registry, instruments, snapshots)`. Каталог `snapshots` связывает идентификаторы с подготовленными `MarketSnapshot` для запроса с явным `snapshot_id`.
+
+Проверка `uv run pytest -q tests/http` включает прохождение реального JobRunner, перезапуск хранилища, изоляцию клиентов и валидацию ответов по JSON Schema из OpenAPI. Полная команда перед PR — `scripts/harness/check.sh`.
+
 ## Команда
 
 - Беляев Н. М.

@@ -38,7 +38,9 @@ def test_migrations_on_empty_database_are_repeatable(tmp_path):
         subprocess.run([sys.executable, "-m", "tradelab.storage.migrate", str(path)], check=True)
 
     with sqlite3.connect(path) as connection:
-        assert connection.execute("SELECT version FROM schema_migrations").fetchall() == [("001_jobs.sql",)]
+        assert connection.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall() == [
+            ("001_jobs.sql",), ("002_job_access.sql",), ("003_job_keys.sql",),
+        ]
         assert connection.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
 
 
