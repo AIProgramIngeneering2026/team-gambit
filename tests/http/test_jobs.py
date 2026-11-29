@@ -184,6 +184,24 @@ def test_concurrent_requests_and_conflicting_key(setup, send_request):
     assert_schema(conflict, "Error")
 
 
+def test_replay_uses_canonical_json_and_client_scoped_key(setup, send_request):
+    gateway, _, body = setup
+    first = send_create(send_request, gateway, body)
+    reordered = {"period": body["period"], "strategy": body["strategy"], "ticker": body["ticker"]}
+
+    replayed = send_create(send_request, gateway, reordered)
+    other_client = send_create(send_request, gateway, body, api_key="test-two")
+
+    assert first["status"] == 202
+    assert replayed["status"] == 200
+    assert json.loads(replayed["body"])["id"] == json.loads(first["body"])["id"]
+    assert other_client["status"] == 202
+    assert json.loads(other_client["body"])["id"] != json.loads(first["body"])["id"]
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 2
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 2
+
+
 def test_expired_key_creates_new_job_and_preserves_old_ownership(setup, send_request):
     gateway, _, body = setup
     first = send_create(send_request, gateway, body)
@@ -280,4 +298,25 @@ def test_sql_failure_while_linking_owner_rolls_back_job_and_key(setup, send_requ
         assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
         assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 0
         connection.execute("DROP TRIGGER owner_failure")
+    assert send_create(send_request, gateway, body)["status"] == 202
+
+
+def test_sql_failure_while_saving_key_rolls_back_job_and_owner(setup, send_request):
+    gateway, _, body = setup
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute(
+            "CREATE TRIGGER key_failure BEFORE INSERT ON job_keys "
+            "BEGIN SELECT RAISE(ABORT, 'private key failure'); END"
+        )
+
+    response = send_create(send_request, gateway, body)
+
+    assert response["status"] == 500
+    assert_schema(response, "Error")
+    assert b"private" not in response["body"]
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_access").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 0
+        connection.execute("DROP TRIGGER key_failure")
     assert send_create(send_request, gateway, body)["status"] == 202
