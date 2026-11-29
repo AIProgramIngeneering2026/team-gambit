@@ -126,6 +126,42 @@ def test_callback_failure_rolls_back_and_releases_lock(database):
     assert JobLifecycle(SQLiteJobRepository(database)).enqueue(job.id, NOW).state is JobState.QUEUED
 
 
+def test_sql_failure_on_completion_preserves_running_job_and_allows_retry(database, core_factory):
+    core = core_factory()
+    queued = core.create_job(strategy="buy_and_hold", params={})
+    repository = SQLiteJobRepository(database)
+    repository.add(queued)
+    lifecycle = JobLifecycle(repository)
+    runner = core.new_runner(lifecycle=lifecycle)
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "CREATE TRIGGER fail_completion BEFORE UPDATE ON jobs "
+            "WHEN json_extract(NEW.payload, '$.job.fields.state.value') = 'completed' "
+            "BEGIN SELECT RAISE(ABORT, 'completion failed'); END"
+        )
+
+    with pytest.raises(sqlite3.IntegrityError, match="completion failed"):
+        core.run_job(queued.id, runner=runner)
+
+    running = SQLiteJobRepository(database).get(queued.id)
+    assert running.state is JobState.RUNNING
+    assert running.result is None
+    assert running.finished_at is None
+    assert [entry.to_state for entry in running.history] == [
+        JobState.CREATED,
+        JobState.QUEUED,
+        JobState.RUNNING,
+    ]
+    assert running.history[:2] == queued.history
+    with sqlite3.connect(database) as connection:
+        connection.execute("DROP TRIGGER fail_completion")
+    result = core.run_job(queued.id).result
+    completed = lifecycle.complete(queued.id, "worker-1", result, core.clock())
+    assert SQLiteJobRepository(database).get(queued.id) == completed
+    assert completed.result == result
+    assert len(completed.history) == len(running.history) + 1
+
+
 def test_concurrent_connections_claim_one_job(database):
     repository = SQLiteJobRepository(database)
     repository.add(Job("job", NOW).enqueue(NOW))
