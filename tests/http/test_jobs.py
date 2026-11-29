@@ -126,6 +126,7 @@ def test_other_client_and_missing_job_have_identical_error(setup, send_request):
     [
         ({"ticker": None}, 422, "invalid_params"),
         ({"ticker": "\ud800"}, 422, "invalid_params"),
+        ({"\ud800": 1}, 422, "invalid_params"),
         ({"strategy": "missing"}, 422, "unknown_operation"),
         ({"period": {"start": "2024-01-01", "end": "2023-01-01"}}, 422, "invalid_params"),
         ({"params": {"extra": 1}}, 422, "invalid_params"),
