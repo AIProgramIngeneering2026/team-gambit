@@ -1,0 +1,81 @@
+import json
+import logging
+from http import HTTPStatus
+from uuid import UUID, uuid4
+
+from tradelab.domain.job import InvalidTransition
+from tradelab.domain.strategy_tool import ToolError
+
+logger = logging.getLogger(__name__)
+
+_STATUS = {
+    "malformed_request": 400, "missing_idempotency_key": 400, "invalid_idempotency_key": 400,
+    "unauthorized": 401, "not_found": 404, "job_not_found": 404, "comparison_not_found": 404,
+    "method_not_allowed": 405, "idempotency_key_reused": 409, "job_state_conflict": 409,
+    "result_not_ready": 409, "result_not_available": 409, "payload_too_large": 413,
+    "invalid_params": 422, "unknown_operation": 422, "too_many_active_jobs": 429,
+    "internal_error": 500, "invalid_market_data": 502, "market_data_unavailable": 503,
+}
+
+
+class APIError(Exception):
+    def __init__(self, code: str, message: str, details=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = dict(details or {})
+        self.status = _STATUS[code]
+
+
+def json_response(start_response, status: int, body, headers=()):
+    encoded = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    start_response(f"{status} {HTTPStatus(status).phrase}", [
+        ("Content-Type", "application/json"), ("Content-Length", str(len(encoded))), *headers,
+    ])
+    return [encoded]
+
+
+class ErrorMiddleware:
+    """Обрабатывает ошибки до начала ответа и выдаёт идентификатор запроса."""
+
+    def __init__(self, application):
+        self.application = application
+
+    def __call__(self, environ, start_response):
+        try:
+            correlation = str(UUID(environ.get("HTTP_X_CORRELATION_ID", "")))
+        except (ValueError, AttributeError):
+            correlation = str(uuid4())
+        environ["tradelab.correlation_id"] = correlation
+        pending = {}
+
+        def capture(status, headers, exc_info=None):
+            pending.update(status=status, headers=headers)
+
+        response = None
+        try:
+            # Материализация также перехватывает исключение при итерации ответа.
+            response = self.application(environ, capture)
+            chunks = list(response)
+            if "status" not in pending:
+                raise RuntimeError("Приложение не начало HTTP-ответ")
+        except Exception as error:
+            if isinstance(error, ToolError) and error.code in ("invalid_params", "unknown_operation"):
+                error = APIError(error.code, error.message, error.details)
+            elif isinstance(error, InvalidTransition):
+                error = APIError("job_state_conflict", error.message, {
+                    "job_id": error.details["job_id"], "current_state": error.details["from_state"],
+                })
+            if not isinstance(error, APIError):
+                logger.exception("Ошибка HTTP-запроса correlation_id=%s", correlation)
+                error = APIError("internal_error", "Внутренняя ошибка сервера")
+            return json_response(start_response, error.status, {"error": {
+                "code": error.code, "message": error.message,
+                "details": error.details, "correlation_id": correlation,
+            }}, [("X-Correlation-ID", correlation)])
+        finally:
+            if response is not None and hasattr(response, "close"):
+                response.close()
+        headers = [(name, value) for name, value in pending["headers"] if name.lower() != "x-correlation-id"]
+        start_response(pending["status"], [*headers, ("X-Correlation-ID", correlation)])
+        return chunks
