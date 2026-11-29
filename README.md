@@ -39,6 +39,24 @@ PYTHONPATH=src uv run --no-project --with pytest python -m pytest -q tests/domai
 
 Перед pull request также запускается `scripts/harness/check.sh`.
 
+## Хранилище SQLite
+
+Перед подключением хранилища примените миграции к файлу базы
+
+```bash
+uv run python -m tradelab.storage.migrate jobs.sqlite3
+```
+
+Повторный запуск применяет только новые версии. Каждая пронумерованная SQL-миграция содержит один SQL-запрос, все новые версии применяются одной транзакцией.
+
+Для сборки сервиса передайте `SQLiteJobRepository("jobs.sqlite3")` из `tradelab.storage.sqlite_job_repository` в существующий `JobLifecycle`. Репозиторий реализует `add`, `get` и `compare_and_set`. Он открывает соединение на операцию, а изменение Job выполняет под `BEGIN IMMEDIATE`. Состояние, история, конфигурация и результат хранятся одним версионируемым JSON-снимком в строке SQLite и фиксируются атомарно. Decimal и временные значения восстанавливаются в доменные типы.
+
+Проверки хранения и перезапуска запускаются командой
+
+```bash
+uv run pytest -q tests/integration/test_sqlite_repository.py
+```
+
 ## Команда
 
 - Беляев Н. М.
