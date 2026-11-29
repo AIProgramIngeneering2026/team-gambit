@@ -4,6 +4,9 @@ import json
 from pathlib import Path
 import sqlite3
 from threading import Barrier
+from threading import Thread
+from urllib.request import Request, urlopen
+from wsgiref.simple_server import make_server
 
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
@@ -13,6 +16,7 @@ from tradelab.domain.backtest import BacktestEngine, InstrumentMetadata, MarketS
 from tradelab.domain.dispatcher import Dispatcher
 from tradelab.domain.instrument_catalog import InMemoryInstrumentCatalog
 from tradelab.domain.job_lifecycle import JobLifecycle
+from tradelab.domain.job import JobFailure
 from tradelab.domain.job_runner import JobRunner
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
@@ -149,6 +153,7 @@ def test_http_validation_errors_leave_no_job_or_key(setup, send_request, change,
         (b"[]", HEADERS, 400, "malformed_request"),
         (b"{broken", HEADERS, 400, "malformed_request"),
         (b'{"ticker":NaN}', HEADERS, 400, "malformed_request"),
+        (b'{"ticker":1e9999}', HEADERS, 400, "malformed_request"),
         (b'{"ticker":"one","ticker":"two"}', HEADERS, 400, "malformed_request"),
         (b"x" * 65537, HEADERS, 413, "payload_too_large"),
     ],
@@ -199,3 +204,80 @@ def test_replay_at_active_limit_succeeds_before_catalog_validation(setup, send_r
     gateway.registry._tools.clear()
     replay = send_create(send_request, gateway, body, key="0")
     assert replay["status"] == 200
+
+
+@pytest.mark.parametrize(
+    ("path", "method", "allowed"),
+    [
+        ("/jobs", "GET", "POST"),
+        ("/jobs/11111111-1111-4111-8111-111111111111", "POST", "GET"),
+        ("/jobs/11111111-1111-4111-8111-111111111111/result", "POST", "GET"),
+    ],
+)
+def test_http_method_error_advertises_allowed_method(setup, send_request, path, method, allowed):
+    gateway, _, _ = setup
+    response = send_request(create_app(gateway, KEYS), path, method, headers=HEADERS)
+    assert response["status"] == 405
+    assert response["headers"]["Allow"] == allowed
+    assert_schema(response, "Error")
+
+
+@pytest.mark.parametrize("state", ["failed", "canceled"])
+def test_unsuccessful_job_has_no_result(setup, send_request, state):
+    gateway, _, body = setup
+    created = send_create(send_request, gateway, body)
+    job_id = json.loads(created["body"])["id"]
+    lifecycle = JobLifecycle(gateway)
+    now = datetime.now(UTC)
+    if state == "failed":
+        lifecycle.fail_to_start(job_id, JobFailure("strategy_unavailable", "Версия недоступна"), now)
+    else:
+        lifecycle.cancel(job_id, now)
+    app = create_app(gateway, KEYS)
+    response = send_request(app, f"/jobs/{job_id}/result", headers=HEADERS)
+    assert response["status"] == 409
+    assert_schema(response, "Error")
+    assert json.loads(response["body"])["error"]["code"] == "result_not_available"
+    status = send_request(app, f"/jobs/{job_id}", headers=HEADERS)
+    assert_schema(status, "Job")
+
+
+def test_http_server_accepts_create_and_read_over_socket(setup):
+    gateway, _, body = setup
+    with make_server("127.0.0.1", 0, create_app(gateway, KEYS)) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            headers = {"X-API-Key": "test-one", "Idempotency-Key": "network-key", "Content-Type": "application/json"}
+            with urlopen(
+                Request(origin + "/jobs", data=json.dumps(body).encode(), headers=headers), timeout=5
+            ) as response:
+                assert response.status == 202
+                document = json.load(response)
+                location = response.headers["Location"]
+            with urlopen(Request(origin + location, headers={"X-API-Key": "test-one"}), timeout=5) as response:
+                assert response.status == 200
+                assert json.load(response)["id"] == document["id"]
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+        assert not worker.is_alive()
+
+
+def test_sql_failure_while_linking_owner_rolls_back_job_and_key(setup, send_request):
+    gateway, _, body = setup
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute(
+            "CREATE TRIGGER owner_failure BEFORE INSERT ON job_access "
+            "BEGIN SELECT RAISE(ABORT, 'private SQL failure'); END"
+        )
+    response = send_create(send_request, gateway, body)
+    assert response["status"] == 500
+    assert_schema(response, "Error")
+    assert b"private" not in response["body"]
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 0
+        connection.execute("DROP TRIGGER owner_failure")
+    assert send_create(send_request, gateway, body)["status"] == 202

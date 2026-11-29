@@ -1,4 +1,5 @@
 import json
+import math
 import re
 from uuid import UUID
 
@@ -10,6 +11,13 @@ from .errors import APIError, ErrorMiddleware, json_response
 
 def _bad_constant(value):
     raise ValueError("Неверное JSON-число")
+
+
+def _finite_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Число за пределами представимого диапазона")
+    return number
 
 
 def _object(pairs):
@@ -35,13 +43,13 @@ class JobApplication:
         method, path = environ["REQUEST_METHOD"], environ["PATH_INFO"]
         if path == "/jobs":
             if method != "POST":
-                raise APIError("method_not_allowed", "Метод не поддерживается")
+                raise APIError("method_not_allowed", "Метод не поддерживается", headers=[("Allow", "POST")])
             return self._create(environ, start_response, client)
         match = re.fullmatch(r"/jobs/([^/]+)(/result)?", path)
         if match is None:
             raise APIError("not_found", "Путь не найден")
         if method != "GET":
-            raise APIError("method_not_allowed", "Метод не поддерживается")
+            raise APIError("method_not_allowed", "Метод не поддерживается", headers=[("Allow", "GET")])
         job_id = match[1]
         try:
             UUID(job_id)
@@ -71,7 +79,9 @@ class JobApplication:
             raw = environ["wsgi.input"].read(length)
             if len(raw) != length:
                 raise ValueError("Неполное тело запроса")
-            body = json.loads(raw.decode("utf-8"), parse_constant=_bad_constant, object_pairs_hook=_object)
+            body = json.loads(
+                raw.decode("utf-8"), parse_constant=_bad_constant, parse_float=_finite_float, object_pairs_hook=_object
+            )
             if not isinstance(body, dict):
                 raise ValueError("Нужен JSON-объект")
         except (ValueError, UnicodeError, RecursionError):
