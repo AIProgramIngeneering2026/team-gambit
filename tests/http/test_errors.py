@@ -15,11 +15,11 @@ from tradelab.http.errors import APIError, ErrorMiddleware, json_response
     (APIError("job_not_found", "Задание не найдено"), 404, "job_not_found"),
     (RuntimeError("SELECT secret FROM /private/database"), 500, "internal_error"),
 ])
-def test_errors_have_contract_status_and_safe_body(request, error, status, code):
+def test_errors_have_contract_status_and_safe_body(send_request, error, status, code):
     def app(environ, start):
         raise error
 
-    response = request(ErrorMiddleware(app))
+    response = send_request(ErrorMiddleware(app))
     body = json.loads(response["body"])["error"]
     assert response["status"] == status
     assert body["code"] == code
@@ -30,23 +30,23 @@ def test_errors_have_contract_status_and_safe_body(request, error, status, code)
     assert b"/private" not in response["body"]
 
 
-def test_success_preserves_body_and_supplied_correlation_id(request):
+def test_success_preserves_body_and_supplied_correlation_id(send_request):
     correlation = "11111111-1111-4111-8111-111111111111"
     def app(environ, start):
         return json_response(start, 200, {"ok": True})
 
-    response = request(ErrorMiddleware(app), headers={"HTTP_X_CORRELATION_ID": correlation})
+    response = send_request(ErrorMiddleware(app), headers={"HTTP_X_CORRELATION_ID": correlation})
     assert response["status"] == 200
     assert json.loads(response["body"]) == {"ok": True}
     assert response["headers"]["X-Correlation-ID"] == correlation
 
 
-def test_exception_during_response_iteration_returns_single_error(request):
+def test_exception_during_response_iteration_returns_single_error(send_request):
     def app(environ, start):
         start("200 OK", [])
         yield b"partial"
         raise RuntimeError("secret")
 
-    response = request(ErrorMiddleware(app))
+    response = send_request(ErrorMiddleware(app))
     assert response["status"] == 500
     assert json.loads(response["body"])["error"]["code"] == "internal_error"

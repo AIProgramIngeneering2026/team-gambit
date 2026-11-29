@@ -5,7 +5,7 @@ import pytest
 
 
 @pytest.fixture
-def request():
+def send_request():
     def send(app, path="/jobs", method="GET", body=b"", headers=None):
         environ = {}
         setup_testing_defaults(environ)
