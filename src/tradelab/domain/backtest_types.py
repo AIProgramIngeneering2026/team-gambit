@@ -77,6 +77,7 @@ class BacktestResult:
     equity_curve: tuple[EquityPoint, ...]
     trades: tuple[Trade, ...]
     signals: tuple[ToolResult, ...]
+    data_as_of: date | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "equity_curve", tuple(self.equity_curve))
