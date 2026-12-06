@@ -80,6 +80,8 @@ RESULT = BacktestResult(
         pytest.param("", LEASE, DEADLINE, id="missing-worker"),
         pytest.param("worker-1", NOW, DEADLINE, id="expired-lease"),
         pytest.param("worker-1", LEASE, NOW, id="expired-deadline"),
+        pytest.param("worker-1", NOW - timedelta(seconds=1), DEADLINE, id="past-lease"),
+        pytest.param("worker-1", LEASE, NOW - timedelta(seconds=1), id="past-deadline"),
     ],
 )
 def test_job_start_with_invalid_claim_keeps_job_queued(worker_id, lease_expires_at, deadline_at):
