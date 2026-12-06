@@ -13,11 +13,11 @@
 | Находка | Ожидаемое поведение и основание | Решение и проверка |
 |---|---|---|
 | Правильный код ошибки с пустым описанием в queued и running | Отказ сохраняет Job целиком. Для failed сохраняются код и описание, как требует жизненный цикл в requirements.md | Добавлен `test_job_failure_with_blank_description_preserves_saved_job` для пустой строки, пробела и управляющих пробелов на обеих стадиях |
-| Повторный или задержанный heartbeat | Аренда сохраняет более поздний срок. Heartbeat сохраняет running, историю и срок выполнения, согласно архитектуре и ADR 0001 | Добавлен `test_job_heartbeat_with_repeated_or_delayed_lease_never_shortens_expiration` с более старым, равным и новым сроком |
+| Повторный или задержанный heartbeat | Аренда сохраняет более поздний срок. Heartbeat сохраняет running, историю и срок выполнения, согласно архитектуре и ADR 0001 | Добавлены `test_job_heartbeat_with_repeated_or_delayed_lease_never_shortens_expiration` с более старым, равным и новым сроком и `test_job_heartbeat_with_delayed_lease_after_extension_keeps_extended_expiration` для запоздалого heartbeat после успешного продления того же Job |
 | Reaper получает Job после смены состояния | Обработка истечения применима к running. Created, queued и терминальные состояния сохраняются целиком | Добавлен `test_job_recovery_when_job_is_not_running_preserves_saved_job` для пяти состояний |
 | Одновременный захват и поздний ответ Tool после отмены | Один исполнитель выигрывает захват, терминальный Job сохраняет результат своего перехода | Покрыто в `test_z1_concurrent_runners_claim_job_and_run_primary_tool_once` и `test_z3_cancel_during_tool_discards_late_success` из `tests/integration/test_job_attacks.py`. Существующие проверки достаточны |
 | Таймаут и повторы внешнего поставщика | Адаптер обязан ограничить ожидание и передать предусмотренную ошибку ядру | Проверка реального адаптера относится к его реализации. Текущий JobRunner принимает готовый снимок. Отсутствие снимка уже проверяет `test_fresh_missing_snapshot_is_market_data_failure_after_start` в `tests/domain/test_job_runner.py` |
 
 ## Проверка
 
-Принятые находки проверяются через публичный `JobLifecycle` и хранилище в памяти. Время фиксировано, параметризация даёт 14 отдельных случаев. Запуск — `uv run pytest -q tests/domain/test_job.py`, полная проверка — `scripts/harness/check.sh`.
+Принятые находки проверяются через публичный `JobLifecycle` и хранилище в памяти. Время фиксировано, новые проверки дают 15 отдельных случаев. Запуск — `uv run pytest -q tests/domain/test_job.py`, полная проверка — `scripts/harness/check.sh`.

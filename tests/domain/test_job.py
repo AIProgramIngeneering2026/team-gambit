@@ -562,6 +562,22 @@ def test_job_heartbeat_with_repeated_or_delayed_lease_never_shortens_expiration(
     assert updated.deadline_at == running.deadline_at
 
 
+def test_job_heartbeat_with_delayed_lease_after_extension_keeps_extended_expiration(lifecycle):
+    service, repository, job_id = lifecycle
+    service.enqueue(job_id, NOW)
+    start(service, job_id)
+    extended_lease = LEASE + timedelta(seconds=30)
+    extended = service.renew_lease(job_id, "worker-1", extended_lease)
+    delayed_lease = LEASE + timedelta(seconds=1)
+
+    updated = service.renew_lease(job_id, "worker-1", delayed_lease)
+
+    assert LEASE < delayed_lease < extended_lease
+    assert updated == extended
+    assert updated.lease_expires_at == extended_lease
+    assert repository.get(job_id) == extended
+
+
 @pytest.mark.parametrize("state", [state for state in JobState if state is not JobState.RUNNING])
 def test_job_recovery_when_job_is_not_running_preserves_saved_job(lifecycle, state):
     service, repository, job_id = lifecycle
