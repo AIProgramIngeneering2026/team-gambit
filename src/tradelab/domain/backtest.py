@@ -217,7 +217,7 @@ class BacktestEngine:
                 result.metrics,
                 buy_and_hold_return=baseline_result.metrics.total_return,
             )
-            return replace(result, metrics=metrics)
+            return replace(result, metrics=metrics, data_as_of=snapshot.bars[-1].trading_date)
 
     def _execute_tool(
         self,
