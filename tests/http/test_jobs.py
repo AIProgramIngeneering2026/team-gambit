@@ -1,0 +1,428 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+import json
+from pathlib import Path
+import sqlite3
+from threading import Barrier
+from threading import Thread
+from urllib.request import Request, urlopen
+from wsgiref.simple_server import make_server
+
+import pytest
+from jsonschema import Draft202012Validator, FormatChecker
+import yaml
+from unittest.mock import Mock, call
+
+from tradelab.domain.backtest import BacktestEngine, InstrumentMetadata, MarketSnapshot
+from tradelab.domain.dispatcher import Dispatcher
+from tradelab.domain.instrument_catalog import InMemoryInstrumentCatalog
+from tradelab.domain.job_lifecycle import JobLifecycle
+from tradelab.domain.job import JobFailure
+from tradelab.domain.job_runner import JobRunner
+from tradelab.domain.registry import Registry
+from tradelab.domain.strategies import register_builtin_strategies
+from tradelab.http.app import create_app
+from tradelab.http.__main__ import KEY_CLEANUP_INTERVAL_SECONDS, purge_expired_keys_hourly
+from tradelab.http.jobs import JobGateway
+from tradelab.storage.migrate import migrate
+
+KEYS = {"test-one": "client-one", "test-two": "client-two"}
+HEADERS = {"HTTP_X_API_KEY": "test-one", "HTTP_IDEMPOTENCY_KEY": "test-key"}
+
+
+@pytest.fixture
+def setup(tmp_path, contract_cases, contract_bars):
+    database = tmp_path / "jobs.sqlite3"
+    migrate(database)
+    registry = Registry()
+    register_builtin_strategies(registry)
+    instrument = contract_cases["instrument"]
+    snapshot = MarketSnapshot(
+        snapshot_id="11111111-1111-4111-8111-111111111111",
+        instrument=InstrumentMetadata(instrument["ticker"], instrument["currency"], instrument["lot_size"]),
+        bars=contract_bars,
+    )
+    catalog = InMemoryInstrumentCatalog({instrument["ticker"]})
+    gateway = JobGateway(database, registry, catalog, {snapshot.snapshot_id: snapshot})
+    body = {"ticker": instrument["ticker"], "strategy": "buy_and_hold", "period": contract_cases["period"]}
+    return gateway, snapshot, body
+
+
+def send_create(send_request, gateway, body, key="test-key", api_key="test-one"):
+    return send_request(
+        create_app(gateway, KEYS),
+        method="POST",
+        body=json.dumps(body).encode(),
+        headers={"HTTP_X_API_KEY": api_key, "HTTP_IDEMPOTENCY_KEY": key},
+    )
+
+
+def assert_schema(response, schema):
+    contract = yaml.safe_load((Path(__file__).parents[2] / "docs/api/openapi.yaml").read_text(encoding="utf-8"))
+    validator = Draft202012Validator(
+        {"$ref": f"#/components/schemas/{schema}", "components": contract["components"]}, format_checker=FormatChecker()
+    )
+    validator.validate(json.loads(response["body"]))
+
+
+def test_http_create_worker_result_and_restart_follow_openapi(setup, send_request):
+    gateway, snapshot, body = setup
+    created = send_create(send_request, gateway, body)
+    assert created["status"] == 202
+    assert_schema(created, "Job")
+    job = json.loads(created["body"])
+    assert created["headers"]["Location"] == f"/jobs/{job['id']}"
+    app = create_app(gateway, KEYS)
+    state = send_request(app, created["headers"]["Location"], headers=HEADERS)
+    assert state["status"] == 200
+    assert_schema(state, "Job")
+    result_path = f"/jobs/{job['id']}/result"
+    pending = send_request(app, result_path, headers=HEADERS)
+    assert pending["status"] == 409
+    assert json.loads(pending["body"])["error"]["code"] == "result_not_ready"
+    now = datetime.now(UTC)
+    engine = BacktestEngine(Dispatcher(gateway.registry))
+    runner = JobRunner(lifecycle=JobLifecycle(gateway), registry=gateway.registry, engine=engine, clock=lambda: now)
+    runner.run(
+        job["id"],
+        snapshot,
+        "worker",
+        now,
+        lease_expires_at=now + timedelta(seconds=30),
+        deadline_at=now + timedelta(minutes=5),
+    )
+    reopened = JobGateway(gateway.database, gateway.registry, gateway.instruments)
+    result = send_request(create_app(reopened, KEYS), result_path, headers=HEADERS)
+    assert result["status"] == 200
+    assert_schema(result, "BacktestResult")
+    document = json.loads(result["body"])
+    assert document["job_id"] == job["id"]
+    assert document["data_as_of"] == snapshot.bars[-1].trading_date.isoformat()
+    replayed = send_create(send_request, reopened, body)
+    assert replayed["status"] == 200
+    assert json.loads(replayed["body"])["state"] == "completed"
+    assert replayed["headers"]["Idempotent-Replayed"] == "true"
+
+
+def test_other_client_and_missing_job_have_identical_error(setup, send_request):
+    gateway, _, body = setup
+    created = send_create(send_request, gateway, body)
+    foreign = send_request(
+        create_app(gateway, KEYS), created["headers"]["Location"], headers={"HTTP_X_API_KEY": "test-two"}
+    )
+    missing = send_request(
+        create_app(gateway, KEYS), "/jobs/22222222-2222-4222-8222-222222222222", headers={"HTTP_X_API_KEY": "test-two"}
+    )
+    for response in (foreign, missing):
+        assert response["status"] == 404
+        assert_schema(response, "Error")
+    foreign_error = json.loads(foreign["body"])["error"]
+    missing_error = json.loads(missing["body"])["error"]
+    foreign_error.pop("correlation_id")
+    missing_error.pop("correlation_id")
+    assert foreign_error == missing_error
+
+
+@pytest.mark.parametrize(
+    ("change", "status", "code"),
+    [
+        ({"ticker": None}, 422, "invalid_params"),
+        ({"ticker": "\ud800"}, 422, "invalid_params"),
+        ({"\ud800": 1}, 422, "invalid_params"),
+        ({"strategy": "missing"}, 422, "unknown_operation"),
+        ({"period": {"start": "2024-01-01", "end": "2023-01-01"}}, 422, "invalid_params"),
+        ({"params": {"extra": 1}}, 422, "invalid_params"),
+        ({"initial_capital": "0"}, 422, "invalid_params"),
+        ({"extra": 1}, 422, "invalid_params"),
+    ],
+)
+def test_http_validation_errors_leave_no_job_or_key(setup, send_request, change, status, code):
+    gateway, _, body = setup
+    response = send_create(send_request, gateway, {**body, **change})
+    assert response["status"] == status
+    assert json.loads(response["body"])["error"]["code"] == code
+    assert_schema(response, "Error")
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 0
+    assert send_create(send_request, gateway, body)["status"] == 202
+
+
+@pytest.mark.parametrize(
+    ("raw", "headers", "status", "code"),
+    [
+        (b"{}", {}, 401, "unauthorized"),
+        (b"{}", {"HTTP_X_API_KEY": "test-one"}, 400, "missing_idempotency_key"),
+        (b"{}", {**HEADERS, "HTTP_IDEMPOTENCY_KEY": "!"}, 400, "invalid_idempotency_key"),
+        (b"[]", HEADERS, 400, "malformed_request"),
+        (b"{broken", HEADERS, 400, "malformed_request"),
+        (b'{"ticker":NaN}', HEADERS, 400, "malformed_request"),
+        (b'{"ticker":1e9999}', HEADERS, 400, "malformed_request"),
+        (b'{"ticker":"one","ticker":"two"}', HEADERS, 400, "malformed_request"),
+        (b"x" * 65537, HEADERS, 413, "payload_too_large"),
+    ],
+)
+def test_http_request_errors_follow_openapi(setup, send_request, raw, headers, status, code):
+    gateway, _, _ = setup
+    response = send_request(create_app(gateway, KEYS), method="POST", body=raw, headers=headers)
+    assert response["status"] == status
+    assert json.loads(response["body"])["error"]["code"] == code
+    assert_schema(response, "Error")
+
+
+def test_concurrent_requests_and_conflicting_key(setup, send_request):
+    gateway, _, body = setup
+    barrier = Barrier(2)
+
+    def create(_):
+        barrier.wait(timeout=5)
+        connection = JobGateway(gateway.database, gateway.registry, gateway.instruments)
+        return send_create(send_request, connection, body)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(create, range(2)))
+    assert sorted(item["status"] for item in results) == [200, 202]
+    assert len({json.loads(item["body"])["id"] for item in results}) == 1
+    conflict = send_create(send_request, gateway, {**body, "initial_capital": "2000.00"})
+    assert conflict["status"] == 409
+    assert_schema(conflict, "Error")
+
+
+def test_replay_uses_canonical_json_and_client_scoped_key(setup, send_request):
+    gateway, _, body = setup
+    first = send_create(send_request, gateway, body)
+    reordered = {"period": body["period"], "strategy": body["strategy"], "ticker": body["ticker"]}
+
+    replayed = send_create(send_request, gateway, reordered)
+    other_client = send_create(send_request, gateway, body, api_key="test-two")
+
+    assert first["status"] == 202
+    assert replayed["status"] == 200
+    assert json.loads(replayed["body"])["id"] == json.loads(first["body"])["id"]
+    assert other_client["status"] == 202
+    assert json.loads(other_client["body"])["id"] != json.loads(first["body"])["id"]
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 2
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 2
+
+
+def test_expired_key_creates_new_job_and_preserves_old_ownership(setup, send_request):
+    gateway, _, body = setup
+    first = send_create(send_request, gateway, body)
+    first_id = json.loads(first["body"])["id"]
+    created_at = datetime.fromisoformat(json.loads(first["body"])["created_at"])
+    with sqlite3.connect(gateway.database) as connection:
+        expires_at = connection.execute("SELECT expires_at FROM job_keys").fetchone()[0]
+        assert expires_at == int(created_at.timestamp()) + 86400
+        connection.execute("UPDATE job_keys SET expires_at=0")
+
+    second = send_create(send_request, gateway, body)
+
+    assert second["status"] == 202
+    assert second["headers"]["Location"] != first["headers"]["Location"]
+    second_id = json.loads(second["body"])["id"]
+    assert "idempotency_key" not in json.loads(first["body"])
+    assert "idempotency_key" not in json.loads(second["body"])
+    assert send_request(create_app(gateway, KEYS), first["headers"]["Location"], headers=HEADERS)["status"] == 200
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute(
+            "SELECT job_id, idempotency_key FROM job_creation_keys ORDER BY rowid"
+        ).fetchall() == [(first_id, "test-key"), (second_id, "test-key")]
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 1
+
+
+def test_purge_expired_keys_preserves_live_keys_jobs_and_diagnostic_keys(setup, send_request):
+    gateway, _, body = setup
+    for key in ("expired-one", "expired-two", "live"):
+        assert send_create(send_request, gateway, body, key=key)["status"] == 202
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute("UPDATE job_keys SET expires_at=0 WHERE idempotency_key LIKE 'expired-%'")
+
+    assert gateway.purge_expired_keys() == 2
+
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT idempotency_key FROM job_keys").fetchall() == [("live",)]
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 3
+        assert connection.execute("SELECT count(*) FROM job_creation_keys").fetchone()[0] == 3
+
+
+def test_replay_at_active_limit_succeeds_before_catalog_validation(setup, send_request):
+    gateway, _, body = setup
+    for index in range(20):
+        assert send_create(send_request, gateway, body, key=str(index))["status"] == 202
+    limited = send_create(send_request, gateway, body, key="new")
+    assert limited["status"] == 429
+    gateway.registry._tools.clear()
+    replay = send_create(send_request, gateway, body, key="0")
+    assert replay["status"] == 200
+
+
+def test_concurrent_replay_creates_only_twentieth_active_job(setup, send_request):
+    gateway, _, body = setup
+    for index in range(19):
+        assert send_create(send_request, gateway, body, key=str(index))["status"] == 202
+    barrier = Barrier(2)
+
+    def create(_):
+        barrier.wait(timeout=5)
+        connection = JobGateway(gateway.database, gateway.registry, gateway.instruments)
+        return send_create(send_request, connection, body)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(create, range(2)))
+
+    assert sorted(item["status"] for item in results) == [200, 202]
+    assert len({json.loads(item["body"])["id"] for item in results}) == 1
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 20
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 20
+
+
+@pytest.mark.parametrize(
+    ("path", "method", "allowed"),
+    [
+        ("/jobs", "GET", "POST"),
+        ("/jobs/11111111-1111-4111-8111-111111111111", "POST", "GET"),
+        ("/jobs/11111111-1111-4111-8111-111111111111/result", "POST", "GET"),
+    ],
+)
+def test_http_method_error_advertises_allowed_method(setup, send_request, path, method, allowed):
+    gateway, _, _ = setup
+    response = send_request(create_app(gateway, KEYS), path, method, headers=HEADERS)
+    assert response["status"] == 405
+    assert response["headers"]["Allow"] == allowed
+    assert_schema(response, "Error")
+
+
+@pytest.mark.parametrize("state", ["failed", "canceled"])
+def test_unsuccessful_job_has_no_result(setup, send_request, state):
+    gateway, _, body = setup
+    created = send_create(send_request, gateway, body)
+    job_id = json.loads(created["body"])["id"]
+    lifecycle = JobLifecycle(gateway)
+    now = datetime.now(UTC)
+    if state == "failed":
+        lifecycle.fail_to_start(job_id, JobFailure("strategy_unavailable", "Версия недоступна"), now)
+    else:
+        lifecycle.cancel(job_id, now)
+    app = create_app(gateway, KEYS)
+    response = send_request(app, f"/jobs/{job_id}/result", headers=HEADERS)
+    assert response["status"] == 409
+    assert_schema(response, "Error")
+    assert json.loads(response["body"])["error"]["code"] == "result_not_available"
+    status = send_request(app, f"/jobs/{job_id}", headers=HEADERS)
+    assert_schema(status, "Job")
+
+
+def test_http_server_accepts_create_and_read_over_socket(setup):
+    gateway, _, body = setup
+    with make_server("127.0.0.1", 0, create_app(gateway, KEYS)) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            headers = {"X-API-Key": "test-one", "Idempotency-Key": "network-key", "Content-Type": "application/json"}
+            with urlopen(
+                Request(origin + "/jobs", data=json.dumps(body).encode(), headers=headers), timeout=5
+            ) as response:
+                assert response.status == 202
+                document = json.load(response)
+                location = response.headers["Location"]
+            with urlopen(Request(origin + location, headers={"X-API-Key": "test-one"}), timeout=5) as response:
+                assert response.status == 200
+                assert json.load(response)["id"] == document["id"]
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+        assert not worker.is_alive()
+
+
+def test_sql_failure_while_linking_owner_rolls_back_job_and_key(setup, send_request):
+    gateway, _, body = setup
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute(
+            "CREATE TRIGGER owner_failure BEFORE INSERT ON job_access "
+            "BEGIN SELECT RAISE(ABORT, 'private SQL failure'); END"
+        )
+    response = send_create(send_request, gateway, body)
+    assert response["status"] == 500
+    assert_schema(response, "Error")
+    assert b"private" not in response["body"]
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 0
+        connection.execute("DROP TRIGGER owner_failure")
+    assert send_create(send_request, gateway, body)["status"] == 202
+
+
+def test_sql_failure_while_saving_key_rolls_back_job_and_owner(setup, send_request):
+    gateway, _, body = setup
+    with sqlite3.connect(gateway.database) as connection:
+        connection.execute(
+            "CREATE TRIGGER key_failure BEFORE INSERT ON job_keys "
+            "BEGIN SELECT RAISE(ABORT, 'private key failure'); END"
+        )
+
+    response = send_create(send_request, gateway, body)
+
+    assert response["status"] == 500
+    assert_schema(response, "Error")
+    assert b"private" not in response["body"]
+    with sqlite3.connect(gateway.database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_access").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_creation_keys").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 0
+        connection.execute("DROP TRIGGER key_failure")
+    assert send_create(send_request, gateway, body)["status"] == 202
+
+
+@pytest.mark.parametrize("schema_version", [3, 4])
+def test_upgrade_preserves_legacy_keys_before_cleanup(setup, send_request, schema_version):
+    gateway, _, body = setup
+    first = send_create(send_request, gateway, body, key="expired-legacy")
+    second = send_create(send_request, gateway, body, key="live-legacy")
+    first_id = json.loads(first["body"])["id"]
+    second_id = json.loads(second["body"])["id"]
+    connection = sqlite3.connect(gateway.database)
+    try:
+        with connection:
+            connection.execute("UPDATE job_keys SET expires_at=0 WHERE job_id=?", (first_id,))
+            connection.execute("DELETE FROM job_creation_keys")
+            connection.execute("DELETE FROM schema_migrations WHERE version='005_backfill_creation_keys.sql'")
+            if schema_version == 3:
+                connection.execute("DROP TABLE job_creation_keys")
+                connection.execute("DELETE FROM schema_migrations WHERE version='004_job_creation_keys.sql'")
+    finally:
+        connection.close()
+
+    migrate(gateway.database)
+    migrate(gateway.database)
+    assert gateway.purge_expired_keys() == 1
+
+    connection = sqlite3.connect(gateway.database)
+    try:
+        assert set(connection.execute("SELECT job_id, idempotency_key FROM job_creation_keys")) == {
+            (first_id, "expired-legacy"), (second_id, "live-legacy"),
+        }
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 2
+        assert connection.execute("SELECT idempotency_key FROM job_keys").fetchall() == [("live-legacy",)]
+    finally:
+        connection.close()
+    assert gateway.get_owned("client-one", first_id).id == first_id
+    replay = send_create(send_request, gateway, body, key="live-legacy")
+    assert replay["status"] == 200
+    assert json.loads(replay["body"])["id"] == second_id
+
+
+def test_cleanup_retries_after_transient_sqlite_error(caplog):
+    gateway = Mock()
+    gateway.purge_expired_keys.side_effect = [sqlite3.OperationalError("database is locked"), 0]
+    stop = Mock()
+    stop.wait.side_effect = [False, True]
+
+    purge_expired_keys_hourly(gateway, stop)
+
+    assert gateway.purge_expired_keys.call_count == 2
+    assert stop.wait.call_args_list == [call(KEY_CLEANUP_INTERVAL_SECONDS)] * 2
+    assert "database is locked" in caplog.text
