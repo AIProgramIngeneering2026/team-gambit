@@ -11,6 +11,10 @@ import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import pytest
+from jsonschema import Draft202012Validator, FormatChecker
+import yaml
+
 from tradelab.domain.backtest import BacktestEngine
 from tradelab.domain.dispatcher import Dispatcher
 from tradelab.domain.job_lifecycle import JobLifecycle
@@ -47,8 +51,18 @@ def api_request(port, path, *, method="GET", body=None, key=None, api_key="test-
         }
 
 
+def assert_document(response, schema):
+    contract = yaml.safe_load((ROOT / "docs/api/openapi.yaml").read_text(encoding="utf-8"))
+    validator = Draft202012Validator(
+        {"$ref": f"#/components/schemas/{schema}", "components": contract["components"]},
+        format_checker=FormatChecker(),
+    )
+    validator.validate(response["body"])
+
+
 def assert_error(response, status, code):
     assert response["status"] == status
+    assert_document(response, "Error")
     assert set(response["body"]) == {"error"}
     error = response["body"]["error"]
     assert error["code"] == code
@@ -121,36 +135,70 @@ def free_port():
         return listener.getsockname()[1]
 
 
-def test_p4_http_flow_and_idempotency_survive_server_restart(tmp_path, contract_cases, contract_snapshot):
+def migrate_empty_database(tmp_path, ticker):
     database = tmp_path / "jobs.sqlite3"
-    ticker = contract_cases["instrument"]["ticker"]
     subprocess.run(
         [sys.executable, "-m", "tradelab.storage.migrate", str(database)],
         cwd=ROOT,
         env=server_environment(ticker),
         check=True,
     )
-    port = free_port()
-    body = {
-        "ticker": ticker,
+    return database
+
+
+def job_body(contract_cases):
+    return {
+        "ticker": contract_cases["instrument"]["ticker"],
         "strategy": "buy_and_hold",
         "period": contract_cases["period"],
     }
-    key = "p4-restart-key"
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "key", "api_key", "status", "code"),
+    [
+        ("POST", "/jobs", b"[]", "bad-json", "test-one", 400, "malformed_request"),
+        ("POST", "/jobs", {}, "unauthorized", None, 401, "unauthorized"),
+        ("GET", MISSING_JOB, None, None, "test-one", 404, "job_not_found"),
+        ("POST", "/jobs", {"strategy": "missing"}, "unknown", "test-one", 422, "unknown_operation"),
+    ],
+    ids=["malformed-request", "unauthorized", "missing-job", "unknown-operation"],
+)
+def test_http_error_with_empty_sqlite_matches_status_and_openapi(
+    tmp_path, contract_cases, method, path, body, key, api_key, status, code
+):
+    ticker = contract_cases["instrument"]["ticker"]
+    database = migrate_empty_database(tmp_path, ticker)
+    if isinstance(body, dict):
+        body = {**job_body(contract_cases), **body}
+    port = free_port()
 
     with running_server(database, port, ticker):
-        assert_error(api_request(port, "/jobs", method="POST", body=b"[]", key="bad-json"), 400, "malformed_request")
-        unknown = api_request(port, "/jobs", method="POST", body={**body, "strategy": "missing"}, key="unknown")
-        assert_error(unknown, 422, "unknown_operation")
-        assert_error(api_request(port, MISSING_JOB), 404, "job_not_found")
+        response = api_request(port, path, method=method, body=body, key=key, api_key=api_key)
 
+    assert_error(response, status, code)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
+        assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 0
+
+
+def test_http_flow_and_idempotency_after_restart_follow_openapi(tmp_path, contract_cases, contract_snapshot):
+    ticker = contract_cases["instrument"]["ticker"]
+    database = migrate_empty_database(tmp_path, ticker)
+    port = free_port()
+    body = job_body(contract_cases)
+    key = "p5-restart-key"
+
+    with running_server(database, port, ticker):
         created = api_request(port, "/jobs", method="POST", body=body, key=key)
         assert created["status"] == 202
+        assert_document(created, "Job")
         job_id = created["body"]["id"]
         location = created["headers"]["Location"]
         assert location == f"/jobs/{job_id}"
         state = api_request(port, location)
         assert state["status"] == 200
+        assert_document(state, "Job")
         assert state["body"]["state"] == "queued"
         assert_error(api_request(port, location, api_key="test-two"), 404, "job_not_found")
         assert_error(api_request(port, f"{location}/result"), 409, "result_not_ready")
@@ -177,15 +225,18 @@ def test_p4_http_flow_and_idempotency_survive_server_restart(tmp_path, contract_
     with running_server(database, port, ticker):
         restored = api_request(port, location)
         assert restored["status"] == 200
+        assert_document(restored, "Job")
         assert restored["body"]["id"] == job_id
         assert restored["body"]["state"] == "completed"
         result = api_request(port, f"{location}/result")
         assert result["status"] == 200
+        assert_document(result, "BacktestResult")
         assert result["body"]["job_id"] == job_id
         assert result["body"]["snapshot_id"] == contract_snapshot.snapshot_id
 
         replayed = api_request(port, "/jobs", method="POST", body=body, key=key)
         assert replayed["status"] == 200
+        assert_document(replayed, "Job")
         assert replayed["headers"]["Idempotent-Replayed"] == "true"
         assert replayed["body"]["id"] == job_id
         assert replayed["body"]["state"] == "completed"

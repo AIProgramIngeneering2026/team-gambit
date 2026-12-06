@@ -74,6 +74,42 @@ RESULT = BacktestResult(
 )
 
 
+@pytest.mark.parametrize(
+    ("worker_id", "lease_expires_at", "deadline_at"),
+    [
+        pytest.param("", LEASE, DEADLINE, id="missing-worker"),
+        pytest.param("worker-1", NOW, DEADLINE, id="expired-lease"),
+        pytest.param("worker-1", LEASE, NOW, id="expired-deadline"),
+        pytest.param("worker-1", NOW - timedelta(seconds=1), DEADLINE, id="past-lease"),
+        pytest.param("worker-1", LEASE, NOW - timedelta(seconds=1), id="past-deadline"),
+    ],
+)
+def test_job_start_with_invalid_claim_keeps_job_queued(worker_id, lease_expires_at, deadline_at):
+    queued = Job("job-1", NOW).enqueue(NOW)
+
+    with pytest.raises(ValueError, match="worker_id"):
+        queued.start(worker_id, NOW, lease_expires_at=lease_expires_at, deadline_at=deadline_at)
+
+    assert queued.state is JobState.QUEUED
+    assert queued.worker_id is None
+    assert queued.started_at is None
+    assert tuple(entry.to_state for entry in queued.history) == (JobState.CREATED, JobState.QUEUED)
+
+
+def test_job_start_with_valid_claim_records_worker_and_deadlines():
+    queued = Job("job-1", NOW).enqueue(NOW)
+
+    running = queued.start("worker-1", NOW, lease_expires_at=LEASE, deadline_at=DEADLINE)
+
+    assert running.state is JobState.RUNNING
+    assert (running.worker_id, running.started_at) == ("worker-1", NOW)
+    assert (running.lease_expires_at, running.deadline_at) == (LEASE, DEADLINE)
+    assert running.history[:-1] == queued.history
+    assert running.history[-1].from_state is JobState.QUEUED
+    assert running.history[-1].actor == "worker"
+    assert queued.state is JobState.QUEUED
+
+
 @pytest.fixture
 def lifecycle():
     repository = InMemoryJobRepository()
@@ -524,3 +560,67 @@ def test_complete_requires_canonical_result_without_partial_write(lifecycle, res
     assert current.history == before.history
     assert current.result is None
     assert current.state is JobState.RUNNING
+
+
+@pytest.mark.parametrize("message", ["", " ", "\t\n"], ids=["empty", "space", "whitespace"])
+@pytest.mark.parametrize("state", [JobState.QUEUED, JobState.RUNNING])
+def test_job_failure_with_blank_description_preserves_saved_job(lifecycle, state, message):
+    service, repository, job_id = lifecycle
+    reach_state(service, job_id, state)
+    before = deepcopy(repository.get(job_id))
+    code = "strategy_unavailable" if state is JobState.QUEUED else "tool_failed"
+    failure = JobFailure(code, message)
+
+    with pytest.raises(ValueError, match="описание"):
+        if state is JobState.QUEUED:
+            service.fail_to_start(job_id, failure, NOW)
+        else:
+            service.fail(job_id, "worker-1", failure, NOW)
+
+    assert repository.get(job_id) == before
+    assert before.error is None
+    assert before.finished_at is None
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1], ids=["older", "same", "newer"])
+def test_job_heartbeat_with_repeated_or_delayed_lease_never_shortens_expiration(lifecycle, delta):
+    service, repository, job_id = lifecycle
+    service.enqueue(job_id, NOW)
+    running = start(service, job_id)
+    candidate = LEASE + timedelta(seconds=delta)
+
+    updated = service.renew_lease(job_id, "worker-1", candidate)
+
+    expected = replace(running, lease_expires_at=max(LEASE, candidate))
+    assert updated == expected
+    assert repository.get(job_id) == expected
+    assert updated.history == running.history
+    assert updated.deadline_at == running.deadline_at
+
+
+def test_job_heartbeat_with_delayed_lease_after_extension_keeps_extended_expiration(lifecycle):
+    service, repository, job_id = lifecycle
+    service.enqueue(job_id, NOW)
+    start(service, job_id)
+    extended_lease = LEASE + timedelta(seconds=30)
+    extended = service.renew_lease(job_id, "worker-1", extended_lease)
+    delayed_lease = LEASE + timedelta(seconds=1)
+
+    updated = service.renew_lease(job_id, "worker-1", delayed_lease)
+
+    assert LEASE < delayed_lease < extended_lease
+    assert updated == extended
+    assert updated.lease_expires_at == extended_lease
+    assert repository.get(job_id) == extended
+
+
+@pytest.mark.parametrize("state", [state for state in JobState if state is not JobState.RUNNING])
+def test_job_recovery_when_job_is_not_running_preserves_saved_job(lifecycle, state):
+    service, repository, job_id = lifecycle
+    reach_state(service, job_id, state)
+    before = repository.get(job_id)
+
+    recovered = service.recover_expired(job_id, DEADLINE + timedelta(days=1))
+
+    assert recovered is None
+    assert repository.get(job_id) == before
