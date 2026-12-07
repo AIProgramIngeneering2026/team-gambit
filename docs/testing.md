@@ -27,4 +27,4 @@ Unit-тесты находятся в `tests/domain`, HTTP-контракт — 
 
 Целевой порог общего покрытия строк и ветвей пакета `tradelab` — **85%**, согласованный с реализацией 5.4 в PR #61. Для переходов Job, ошибок и атомарной записи результата обязательны проверки поведения даже при достигнутом пороге.
 
-Базовая команда — `uv run pytest -q`. Полная проверка перед PR — `scripts/harness/check.sh`. После подключения 5.4 покрытие измеряют команды `uv run coverage run -m pytest -q` и `uv run coverage report`, общий порог задаётся в `pyproject.toml`. GitHub Actions запускает полную проверку на каждом PR. Обязательность успешной проверки для merge настраивается в 5.5.
+Базовая команда — `uv run pytest -q`. Полная проверка перед PR — `scripts/harness/check.sh`. Покрытие измеряют команды `uv run coverage run -m pytest -q` и `uv run coverage report`, общий порог задаётся в `pyproject.toml`. GitHub Actions запускает полную проверку на каждом PR. Для `main` включён [ruleset «main: обязательный CI»](https://github.com/AIProgramIngeneering2026/team-gambit/rules/28908616): перед merge требуются актуальная ветка и успешный `CI / check`, поэтому красная проверка блокирует слияние.
