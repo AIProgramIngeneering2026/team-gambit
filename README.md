@@ -100,3 +100,5 @@ uv run coverage report
 ```bash
 scripts/harness/check.sh
 ```
+
+Для `main` включён [ruleset «main: обязательный CI»](https://github.com/AIProgramIngeneering2026/team-gambit/rules/28908616). Перед merge ветка должна быть актуальной, а `CI / check` — успешным. Этот check объединяет тесты, измерение покрытия и остальные обязательные проверки репозитория; его падение блокирует слияние.
