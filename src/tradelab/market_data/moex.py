@@ -11,20 +11,13 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from tradelab.domain.market_data import MarketDataError
 from tradelab.domain.strategy_tool import Candle
 
+from .retry import IssTemporaryError, RequestBudget, request_with_retries
+
 
 _MOSCOW = timezone(timedelta(hours=3))
 _FIELDS = ("begin", "end", "open", "high", "low", "close", "volume")
 _MAX_PAGE_BYTES = 1_048_576
 _TEMPORARY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
-
-
-class IssTemporaryError(MarketDataError):
-    def __init__(
-        self, message: str, *, status: int | None = None, retry_after: str | None = None
-    ) -> None:
-        super().__init__("market_data_unavailable", message)
-        self.status = status
-        self.retry_after = retry_after
 
 
 class _RejectRedirect(HTTPRedirectHandler):
@@ -82,13 +75,20 @@ def _read_page(payload: bytes) -> list[Candle]:
 
 
 class MoexCandleProvider:
-    def __init__(self, base_url: str = "https://iss.moex.com", timeout: float = 5.0) -> None:
+    def __init__(
+        self, base_url: str = "https://iss.moex.com", timeout: float = 5.0, *, max_attempts: int = 3
+    ) -> None:
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Таймаут ISS должен быть конечным положительным числом")
+        if type(max_attempts) is not int or not 1 <= max_attempts <= 5:
+            raise ValueError("Число попыток ISS должно быть целым от 1 до 5")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.max_attempts = max_attempts
 
-    def load_candles(self, ticker: str, start: date, end: date) -> tuple[Candle, ...]:
+    def load_candles(
+        self, ticker: str, start: date, end: date, *, budget: RequestBudget
+    ) -> tuple[Candle, ...]:
         path = f"/iss/engines/stock/markets/shares/securities/{quote(ticker, safe='')}/candles.json"
         by_date: dict[date, Candle] = {}
         while True:
@@ -96,7 +96,15 @@ class MoexCandleProvider:
                 "interval": 24, "from": start.isoformat(), "till": f"{end.isoformat()} 23:59:59",
                 "start": len(by_date),
             })
-            page = _read_page(self._get(f"{self.base_url}{path}?{query}"))
+            url = f"{self.base_url}{path}?{query}"
+            payload = request_with_retries(
+                lambda timeout: self._get(url, timeout),
+                budget=budget,
+                timeout=self.timeout,
+                max_attempts=self.max_attempts,
+            )
+            page = _read_page(payload)
+            budget.remaining()
             if not page:
                 return tuple(by_date[day] for day in sorted(by_date))
             for candle in page:
@@ -105,10 +113,10 @@ class MoexCandleProvider:
                     raise MarketDataError("invalid_market_data", "ISS вернул дубль или свечу вне диапазона")
                 by_date[day] = candle
 
-    def _get(self, url: str) -> bytes:
+    def _get(self, url: str, timeout: float) -> bytes:
         request = Request(url, headers={"Accept": "application/json"})
         try:
-            with _open_url(request, timeout=self.timeout) as response:
+            with _open_url(request, timeout=timeout) as response:
                 _check_status(response.status, response.headers.get("Retry-After"))
                 content_types = response.headers.get_all("Content-Type") or []
                 if len(content_types) != 1 or content_types[0].split(";", 1)[0].strip().lower() != "application/json":

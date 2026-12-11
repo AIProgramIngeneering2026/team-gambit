@@ -84,6 +84,8 @@ uv run python -m tradelab.worker --database jobs.sqlite3 --job-id <id>
 
 Для теста адрес можно заменить через `TRADELAB_MOEX_BASE_URL`. Подробности запроса, формата свечей и ошибок изложены в [контракте ISS](docs/market-data-contract.md).
 
+Для внешнего GET по умолчанию разрешены три попытки и общий бюджет загрузки 30 секунд. Настройки `TRADELAB_MOEX_MAX_ATTEMPTS`, `TRADELAB_MOEX_TOTAL_TIMEOUT` и `TRADELAB_MOEX_REQUEST_TIMEOUT` описаны в [контракте ISS](docs/market-data-contract.md#повторы).
+
 ## Команда
 
 - Беляев Н. М.

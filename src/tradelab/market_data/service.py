@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from datetime import date, datetime, timedelta
+import math
 from typing import Protocol
 from uuid import uuid4
 
@@ -8,18 +9,27 @@ from tradelab.domain.backtest_types import BacktestPeriod
 from tradelab.domain.market_data import MarketDataError
 from tradelab.domain.strategy_tool import Candle
 
+from .retry import DEFAULT_BUDGET_SECONDS, RequestBudget
 
 _HISTORY_START = date(1990, 1, 1)
 
 
 class MarketDataProvider(Protocol):
-    def load_candles(self, ticker: str, start: date, end: date) -> tuple[Candle, ...]: ...
+    def load_candles(
+        self, ticker: str, start: date, end: date, *, budget: RequestBudget
+    ) -> tuple[Candle, ...]: ...
 
 
 class MarketDataService:
-    def __init__(self, provider: MarketDataProvider, instruments: Mapping[str, InstrumentMetadata]) -> None:
+    def __init__(
+        self, provider: MarketDataProvider, instruments: Mapping[str, InstrumentMetadata],
+        *, total_timeout: float = DEFAULT_BUDGET_SECONDS,
+    ) -> None:
+        if not math.isfinite(total_timeout) or total_timeout <= 0:
+            raise ValueError("Общий таймаут ISS должен быть конечным положительным числом")
         self._provider = provider
         self._instruments = dict(instruments)
+        self._total_timeout = total_timeout
 
     def load_snapshot(
         self, ticker: str, period: BacktestPeriod, *, warmup: int, as_of: datetime
@@ -28,13 +38,14 @@ class MarketDataService:
         if instrument is None:
             raise MarketDataError("market_data_unavailable", "Нет настроенных метаданных инструмента")
 
-        bars = self._closed_bars(ticker, period.start, period.end, as_of)
+        budget = RequestBudget.start(self._total_timeout)
+        bars = self._closed_bars(ticker, period.start, period.end, as_of, budget)
         history: list[Candle] = []
         boundary = period.start
         step = max(30, 2 * warmup)
         while len(history) < warmup and boundary > _HISTORY_START:
             start = boundary - timedelta(days=min(step, (boundary - _HISTORY_START).days))
-            earlier = self._closed_bars(ticker, start, boundary - timedelta(days=1), as_of)
+            earlier = self._closed_bars(ticker, start, boundary - timedelta(days=1), as_of, budget)
             history = earlier + history
             boundary = start
             step *= 2
@@ -42,5 +53,8 @@ class MarketDataService:
             bars = history[-warmup:] + bars
         return MarketSnapshot(str(uuid4()), instrument, tuple(bars))
 
-    def _closed_bars(self, ticker: str, start: date, end: date, as_of: datetime) -> list[Candle]:
-        return [bar for bar in self._provider.load_candles(ticker, start, end) if bar.close_time <= as_of]
+    def _closed_bars(
+        self, ticker: str, start: date, end: date, as_of: datetime, budget: RequestBudget
+    ) -> list[Candle]:
+        candles = self._provider.load_candles(ticker, start, end, budget=budget)
+        return [bar for bar in candles if bar.close_time <= as_of]
