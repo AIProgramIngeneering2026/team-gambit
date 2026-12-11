@@ -124,6 +124,11 @@ class MoexCandleProvider:
                         "invalid_market_data", "ISS не вернул единственный Content-Type application/json"
                     )
                 payload = response.read(_MAX_PAGE_BYTES + 1)
+                if len(payload) > _MAX_PAGE_BYTES:
+                    raise MarketDataError("invalid_market_data", "Ответ ISS превышает допустимый размер")
+                # Ограниченное read() при раннем EOF может не вызвать IncompleteRead.
+                if response.length:
+                    raise IssTemporaryError("Нет полного ответа от ISS")
         except HTTPError as error:
             error.close()
             _check_status(error.code, error.headers.get("Retry-After") if error.headers is not None else None)
@@ -138,6 +143,4 @@ class MoexCandleProvider:
             raise IssTemporaryError("Нет полного ответа от ISS") from error
         except HTTPException as error:
             raise MarketDataError("invalid_market_data", "Некорректный HTTP-ответ ISS") from error
-        if len(payload) > _MAX_PAGE_BYTES:
-            raise MarketDataError("invalid_market_data", "Ответ ISS превышает допустимый размер")
         return payload

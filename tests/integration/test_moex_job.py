@@ -4,7 +4,8 @@ import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from email.message import Message
+from http.client import HTTPResponse
+from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
@@ -28,13 +29,15 @@ from tradelab.worker import main
 _COLUMNS = ["volume", "low", "open", "close", "high", "begin", "end"]
 
 
-class IssReply(io.BytesIO):
-    def __init__(self, rows, status=200, content_types=("application/json; charset=utf-8",)):
-        super().__init__(json.dumps({"candles": {"columns": _COLUMNS, "data": rows}}).encode())
-        self.status = status
-        self.headers = Message()
-        for content_type in content_types:
-            self.headers["Content-Type"] = content_type
+class IssReply(HTTPResponse):
+    def __init__(self, rows, status, content_types, *, truncated=False):
+        body = json.dumps({"candles": {"columns": _COLUMNS, "data": rows}}).encode()
+        declared_length = len(body) + int(truncated)
+        headers = [f"HTTP/1.1 {status} ISS", f"Content-Length: {declared_length}"]
+        headers.extend(f"Content-Type: {content_type}" for content_type in content_types)
+        raw_response = "\r\n".join(headers).encode("ascii") + b"\r\n\r\n" + body
+        super().__init__(SimpleNamespace(makefile=lambda _: io.BytesIO(raw_response)))
+        self.begin()
 
 
 @pytest.fixture
@@ -73,7 +76,7 @@ def moex_job(tmp_path, monkeypatch, contract_cases):
     def run(
         *, unavailable=False, saved_snapshot_id=None, status=200,
         content_types=("application/json; charset=utf-8",), status_sequence=(), retry_after=None,
-        advance_time=None, elapsed=0.0, timeouts=None,
+        advance_time=None, elapsed=0.0, timeouts=None, truncated=False,
     ):
         if saved_snapshot_id is not None:
             repository.compare_and_set(
@@ -104,7 +107,7 @@ def moex_job(tmp_path, monkeypatch, contract_cases):
                 raise URLError("temporary outage")
             index = len(calls) - 1
             code = status_sequence[index] if index < len(status_sequence) else status
-            reply = IssReply(rows[offset:offset + 3], code, content_types)
+            reply = IssReply(rows[offset:offset + 3], code, content_types, truncated=truncated)
             if retry_after is not None:
                 reply.headers["Retry-After"] = retry_after
             if code >= 400:
@@ -171,6 +174,17 @@ def test_p6_2_readable_candles_with_bad_headers_fail_job(moex_job, content_types
     assert calls == [0]
     assert job.state is JobState.FAILED
     assert job.error.code == "invalid_market_data"
+    assert job.snapshot_id is None and job.result is None
+
+
+def test_p6_2_readable_candles_with_truncated_body_fail_job(moex_job):
+    run, _, calls = moex_job
+
+    job = run(truncated=True)
+
+    assert calls == [0]
+    assert job.state is JobState.FAILED
+    assert job.error.code == "market_data_unavailable"
     assert job.snapshot_id is None and job.result is None
 
 
