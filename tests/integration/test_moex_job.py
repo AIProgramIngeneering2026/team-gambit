@@ -3,7 +3,8 @@ import json
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
-from urllib.error import URLError
+from email.message import Message
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
@@ -27,8 +28,12 @@ _COLUMNS = ["volume", "low", "open", "close", "high", "begin", "end"]
 
 
 class IssReply(io.BytesIO):
-    status = 200
-    headers = {"Content-Type": "application/json; charset=utf-8"}
+    def __init__(self, rows, status=200, content_types=("application/json; charset=utf-8",)):
+        super().__init__(json.dumps({"candles": {"columns": _COLUMNS, "data": rows}}).encode())
+        self.status = status
+        self.headers = Message()
+        for content_type in content_types:
+            self.headers["Content-Type"] = content_type
 
 
 @pytest.fixture
@@ -62,7 +67,8 @@ def moex_job(tmp_path, monkeypatch, contract_cases):
     }))
     calls = []
 
-    def run(*, unavailable=False, saved_snapshot_id=None):
+    def run(*, unavailable=False, saved_snapshot_id=None, status=200,
+            content_types=("application/json; charset=utf-8",)):
         if saved_snapshot_id is not None:
             repository.compare_and_set(
                 job.id, JobState.QUEUED, lambda current: replace(current, snapshot_id=saved_snapshot_id)
@@ -84,11 +90,12 @@ def moex_job(tmp_path, monkeypatch, contract_cases):
             calls.append(offset)
             if unavailable:
                 raise URLError("temporary outage")
-            return IssReply(json.dumps({
-                "candles": {"columns": _COLUMNS, "data": rows[offset:offset + 3]},
-            }).encode())
+            reply = IssReply(rows[offset:offset + 3], status, content_types)
+            if status >= 400:
+                raise HTTPError(request.full_url, status, "ISS", reply.headers, reply)
+            return reply
 
-        monkeypatch.setattr(moex, "urlopen", fake_open)
+        monkeypatch.setattr(moex, "_open_url", fake_open)
         main(["--database", str(database), "--job-id", job.id])
         return repository.get(job.id)
 
@@ -133,6 +140,37 @@ def test_p6_1_worker_does_not_reload_missing_saved_snapshot(moex_job, contract_c
     assert job.state is JobState.FAILED
     assert job.error.code == "snapshot_not_found"
     assert job.snapshot_id == expected_id and job.result is None
+
+
+@pytest.mark.parametrize("content_types", [
+    (), ("text/plain",), ("application/json", "text/plain"),
+], ids=["missing", "wrong-media-type", "duplicate"])
+def test_p6_2_readable_candles_with_bad_headers_fail_job(moex_job, content_types):
+    run, _, calls = moex_job
+
+    job = run(content_types=content_types)
+
+    assert calls == [0]
+    assert job.state is JobState.FAILED
+    assert job.error.code == "invalid_market_data"
+    assert job.snapshot_id is None and job.result is None
+
+
+@pytest.mark.parametrize(("status", "code"), [
+    (204, "invalid_market_data"),
+    (302, "invalid_market_data"),
+    (404, "invalid_market_data"),
+    (503, "market_data_unavailable"),
+])
+def test_p6_2_iss_status_is_classified_before_parsing_candles(moex_job, status, code):
+    run, _, calls = moex_job
+
+    job = run(status=status)
+
+    assert calls == [0]
+    assert job.state is JobState.FAILED
+    assert job.error.code == code
+    assert job.snapshot_id is None and job.result is None
 
 
 def test_p6_1_snapshot_takes_nearest_closed_warmup_bars(contract_bars, contract_snapshot):
