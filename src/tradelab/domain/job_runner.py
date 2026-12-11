@@ -6,6 +6,7 @@ from .backtest_types import BacktestResult
 from .job import InvalidTransition, Job, JobFailure
 from .job_lifecycle import JobLifecycle
 from .job_repository import JobRepository
+from .market_data import MarketDataError, MarketDataSource
 from .registry import Registry
 from .strategy_tool import ToolError
 
@@ -31,12 +32,14 @@ class JobRunner:
         registry: Registry,
         engine: BacktestEngine,
         clock: Callable[[], datetime] = _utc_now,
+        market_data: MarketDataSource | None = None,
     ) -> None:
         self._lifecycle = lifecycle
         self._repository: JobRepository = lifecycle.repository
         self._registry = registry
         self._engine = engine
         self._clock = clock
+        self._market_data = market_data
 
     def run(
         self,
@@ -54,8 +57,8 @@ class JobRunner:
             raise ValueError("Для выполнения задания нужна конфигурация бэктеста")
 
         try:
-            self._registry.get(config.strategy.name, config.strategy.version)
-            self._registry.get(config.baseline.name, config.baseline.version)
+            strategy = self._registry.get(config.strategy.name, config.strategy.version)
+            baseline = self._registry.get(config.baseline.name, config.baseline.version)
         except ToolError as error:
             return self._lifecycle.fail_to_start(
                 job_id,
@@ -92,6 +95,28 @@ class JobRunner:
             lease_expires_at=lease_expires_at,
             deadline_at=deadline_at,
         )
+        if snapshot is None and self._market_data is not None:
+            try:
+                warmup = max(
+                    strategy.required_bars(config.strategy.normalized_params),
+                    baseline.required_bars(config.baseline.normalized_params),
+                ) - 1
+                snapshot = self._market_data.load_snapshot(
+                    config.ticker, config.period, warmup=warmup, as_of=now
+                )
+            except MarketDataError as error:
+                return self._fail_late_aware(
+                    job_id, worker_id, JobFailure(error.code, str(error)), self._clock()
+                )
+            except Exception:
+                return self._fail_late_aware(
+                    job_id, worker_id,
+                    JobFailure("internal_error", "Неожиданная ошибка загрузки рыночных данных"),
+                    self._clock(),
+                )
+            loaded_at = self._clock()
+            if loaded_at > deadline_at:
+                return self._fail_late_aware(job_id, worker_id, _TIMEOUT_FAILURE, loaded_at)
         if snapshot is None:
             return self._fail_late_aware(
                 job_id,
