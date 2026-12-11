@@ -162,3 +162,16 @@ def test_p6_1_snapshot_takes_nearest_closed_warmup_bars(contract_bars, contract_
     )
 
     assert snapshot.bars == (old_history[-1], second, current)
+
+
+def test_p6_3_valid_iss_response_with_inverted_ohlc_fails_job(moex_job):
+    run, rows, calls = moex_job
+    rows[0][_COLUMNS.index("high")] = 9
+    assert rows[0][_COLUMNS.index("low")] == 10
+
+    job = run()
+
+    assert calls == [0, 3, 6, 7]
+    assert job.state is JobState.FAILED
+    assert job.error.code == "invalid_market_data"
+    assert job.snapshot_id is None and job.result is None
