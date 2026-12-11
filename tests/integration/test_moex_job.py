@@ -1,7 +1,8 @@
 import io
 import json
+import sqlite3
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from http.client import HTTPResponse
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from tradelab.domain.job import JobState
 from tradelab.domain.job_service import JobService
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
-from tradelab.market_data import moex
+from tradelab.market_data import moex, retry
 from tradelab.market_data.service import MarketDataService
 from tradelab.storage.migrate import migrate
 from tradelab.storage.sqlite_job_repository import SQLiteJobRepository
@@ -65,13 +66,18 @@ def moex_job(tmp_path, monkeypatch, contract_cases):
     ]
     monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", "http://iss.test:8765/fixture/")
     monkeypatch.setenv("TRADELAB_MOEX_REQUEST_TIMEOUT", "0.5")
+    monkeypatch.setenv("TRADELAB_MOEX_MAX_ATTEMPTS", "1")
+    monkeypatch.setenv("TRADELAB_MOEX_TOTAL_TIMEOUT", "30")
     monkeypatch.setenv("TRADELAB_INSTRUMENTS", json.dumps({
         ticker: {"currency": instrument["currency"], "lot_size": instrument["lot_size"]},
     }))
     calls = []
 
-    def run(*, unavailable=False, saved_snapshot_id=None, status=200,
-            content_types=("application/json; charset=utf-8",), truncated=False):
+    def run(
+        *, unavailable=False, saved_snapshot_id=None, status=200,
+        content_types=("application/json; charset=utf-8",), status_sequence=(), retry_after=None,
+        advance_time=None, elapsed=0.0, timeouts=None, truncated=False,
+    ):
         if saved_snapshot_id is not None:
             repository.compare_and_set(
                 job.id, JobState.QUEUED, lambda current: replace(current, snapshot_id=saved_snapshot_id)
@@ -88,18 +94,30 @@ def moex_job(tmp_path, monkeypatch, contract_cases):
             assert query["interval"] == ["24"]
             assert query["from"] == [contract_cases["period"]["start"]]
             assert query["till"] == [contract_cases["period"]["end"] + " 23:59:59"]
-            assert request.get_header("Accept") == "application/json" and timeout == 0.5
+            assert request.get_header("Accept") == "application/json"
+            if timeouts is None:
+                assert timeout == 0.5
+            else:
+                timeouts.append(timeout)
             offset = int(query["start"][0])
             calls.append(offset)
+            if advance_time is not None:
+                advance_time(elapsed)
             if unavailable:
                 raise URLError("temporary outage")
-            reply = IssReply(rows[offset:offset + 3], status, content_types, truncated=truncated)
-            if status >= 400:
-                raise HTTPError(request.full_url, status, "ISS", reply.headers, reply)
+            index = len(calls) - 1
+            code = status_sequence[index] if index < len(status_sequence) else status
+            reply = IssReply(rows[offset:offset + 3], code, content_types, truncated=truncated)
+            if retry_after is not None:
+                reply.headers["Retry-After"] = retry_after
+            if code >= 400:
+                raise HTTPError(request.full_url, code, "ISS", reply.headers, reply)
             return reply
 
         monkeypatch.setattr(moex, "_open_url", fake_open)
         main(["--database", str(database), "--job-id", job.id])
+        with sqlite3.connect(database) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
         return repository.get(job.id)
 
     return run, rows, calls
@@ -187,6 +205,114 @@ def test_p6_2_iss_status_is_classified_before_parsing_candles(moex_job, status, 
     assert job.snapshot_id is None and job.result is None
 
 
+@pytest.fixture
+def retry_clock(monkeypatch, moex_job):
+    elapsed = 0.0
+    waits = []
+
+    def advance(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+
+    def sleep(seconds):
+        waits.append(seconds)
+        advance(seconds)
+
+    monkeypatch.setattr(retry, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(retry, "sleep", sleep)
+    monkeypatch.setenv("TRADELAB_MOEX_MAX_ATTEMPTS", "3")
+    return advance, waits
+
+
+@pytest.mark.parametrize(("retry_after", "expected_wait"), [(None, 0.1), ("1", 1.0)])
+def test_p6_5_503_retries_same_page_and_saves_one_job(
+    moex_job, retry_clock, contract_cases, retry_after, expected_wait,
+):
+    run, rows, calls = moex_job
+    _, waits = retry_clock
+
+    job = run(status_sequence=(503,), retry_after=retry_after)
+
+    assert calls == [0] + list(range(0, len(rows), 3)) + [len(rows)]
+    assert waits == [expected_wait]
+    assert job.state is JobState.COMPLETED
+    expected = next(case for case in contract_cases["backtests"] if case["strategy"] == "buy_and_hold")
+    assert job.result.metrics.final_equity == Decimal(expected["expected_final_equity"])
+    assert job.snapshot_id == job.result.snapshot_id
+
+
+@pytest.mark.parametrize(("status", "content_types"), [
+    (404, ("application/json",)), (200, ("text/plain",)),
+])
+def test_p6_5_permanent_error_is_not_retried(moex_job, retry_clock, status, content_types):
+    run, _, calls = moex_job
+    _, waits = retry_clock
+
+    job = run(status=status, content_types=content_types)
+
+    assert calls == [0] and not waits
+    assert job.state is JobState.FAILED
+    assert job.error.code == "invalid_market_data"
+    assert job.snapshot_id is None and job.result is None
+
+
+def test_p6_5_retry_limit_stops_after_three_attempts(moex_job, retry_clock):
+    run, _, calls = moex_job
+    _, waits = retry_clock
+
+    job = run(status=503)
+
+    assert calls == [0, 0, 0] and waits == [0.1, 0.1]
+    assert job.state is JobState.FAILED
+    assert job.error.code == "market_data_unavailable"
+    assert job.snapshot_id is None and job.result is None
+
+
+@pytest.mark.parametrize("retry_after", ["Fri, 11 Dec 2026 12:00:02 GMT", "Fri Dec 11 12:00:02 2026"])
+def test_p6_5_http_date_beyond_budget_prevents_retry(moex_job, retry_clock, monkeypatch, retry_after):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 11, 12, 0, tzinfo=UTC).astimezone(tz)
+
+    run, _, calls = moex_job
+    _, waits = retry_clock
+    monkeypatch.setattr(retry, "datetime", FixedDateTime)
+    monkeypatch.setenv("TRADELAB_MOEX_TOTAL_TIMEOUT", "1")
+
+    job = run(status_sequence=(503,), retry_after=retry_after)
+
+    assert calls == [0] and not waits
+    assert job.state is JobState.FAILED
+    assert job.error.code == "market_data_unavailable"
+    assert job.snapshot_id is None and job.result is None
+
+
+@pytest.mark.parametrize(("retry_after", "calls_expected", "waits_expected"), [
+    ("2", [0], []),
+    ("0", [0, 3, 3], [0.1]),
+])
+def test_p6_5_one_budget_covers_pages_and_retry_after(
+    moex_job, retry_clock, monkeypatch, retry_after, calls_expected, waits_expected,
+):
+    run, _, calls = moex_job
+    advance, waits = retry_clock
+    monkeypatch.setenv("TRADELAB_MOEX_TOTAL_TIMEOUT", "1")
+    timeouts = []
+
+    sequence = (429,) if retry_after == "2" else (200, 503)
+    job = run(
+        status_sequence=sequence, retry_after=retry_after, advance_time=advance, elapsed=0.4,
+        timeouts=timeouts,
+    )
+
+    assert calls == calls_expected and waits == waits_expected
+    assert timeouts == pytest.approx([0.5] if retry_after == "2" else [0.5, 0.5, 0.1])
+    assert job.state is JobState.FAILED
+    assert job.error.code == "market_data_unavailable"
+    assert job.snapshot_id is None and job.result is None
+
+
 def test_p6_1_snapshot_takes_nearest_closed_warmup_bars(contract_bars, contract_snapshot):
     first, second, current, last = contract_bars[:4]
     start = current.trading_date
@@ -203,7 +329,7 @@ def test_p6_1_snapshot_takes_nearest_closed_warmup_bars(contract_bars, contract_
     available = (*old_history, second, current, last)
 
     class Provider:
-        def load_candles(self, ticker, from_date, till_date):
+        def load_candles(self, ticker, from_date, till_date, *, budget):
             assert ticker == contract_snapshot.instrument.ticker
             return tuple(bar for bar in available if from_date <= bar.trading_date <= till_date)
 
