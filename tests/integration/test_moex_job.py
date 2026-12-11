@@ -2,7 +2,7 @@ import io
 import json
 import sqlite3
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from email.message import Message
 from urllib.error import HTTPError, URLError
@@ -249,6 +249,26 @@ def test_p6_5_retry_limit_stops_after_three_attempts(moex_job, retry_clock):
     job = run(status=503)
 
     assert calls == [0, 0, 0] and waits == [0.1, 0.1]
+    assert job.state is JobState.FAILED
+    assert job.error.code == "market_data_unavailable"
+    assert job.snapshot_id is None and job.result is None
+
+
+@pytest.mark.parametrize("retry_after", ["Fri, 11 Dec 2026 12:00:02 GMT", "Fri Dec 11 12:00:02 2026"])
+def test_p6_5_http_date_beyond_budget_prevents_retry(moex_job, retry_clock, monkeypatch, retry_after):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 11, 12, 0, tzinfo=UTC).astimezone(tz)
+
+    run, _, calls = moex_job
+    _, waits = retry_clock
+    monkeypatch.setattr(retry, "datetime", FixedDateTime)
+    monkeypatch.setenv("TRADELAB_MOEX_TOTAL_TIMEOUT", "1")
+
+    job = run(status_sequence=(503,), retry_after=retry_after)
+
+    assert calls == [0] and not waits
     assert job.state is JobState.FAILED
     assert job.error.code == "market_data_unavailable"
     assert job.snapshot_id is None and job.result is None

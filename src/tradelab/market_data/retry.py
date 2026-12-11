@@ -1,4 +1,5 @@
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -10,6 +11,7 @@ from tradelab.domain.market_data import MarketDataError
 
 DEFAULT_BUDGET_SECONDS = 30.0
 RETRY_PAUSE_SECONDS = 0.1
+_ASCTIME_HTTP_DATE = re.compile(r"[A-Za-z]{3} [A-Za-z]{3} (?: [1-9]|[0-9]{2}) [0-9]{2}:[0-9]{2}:[0-9]{2} [0-9]{4}")
 
 
 class IssTemporaryError(MarketDataError):
@@ -46,8 +48,13 @@ def _retry_after_seconds(header: str | None) -> float:
         return float(value)
     try:
         at = parsedate_to_datetime(value)
-        if at is None or at.tzinfo is None:
+        if at is None:
             return 0
+        if at.tzinfo is None:
+            if not _ASCTIME_HTTP_DATE.fullmatch(value):
+                return 0
+            # HTTP использует UTC для формата asctime без явной зоны.
+            at = at.replace(tzinfo=UTC)
         return max(0, (at - datetime.now(UTC)).total_seconds())
     except (ValueError, TypeError, OverflowError):
         return 0
