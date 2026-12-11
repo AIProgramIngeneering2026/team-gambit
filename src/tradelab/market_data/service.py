@@ -43,4 +43,10 @@ class MarketDataService:
         return MarketSnapshot(str(uuid4()), instrument, tuple(bars))
 
     def _closed_bars(self, ticker: str, start: date, end: date, as_of: datetime) -> list[Candle]:
-        return [bar for bar in self._provider.load_candles(ticker, start, end) if bar.close_time <= as_of]
+        bars = [bar for bar in self._provider.load_candles(ticker, start, end) if bar.close_time <= as_of]
+        for bar in bars:
+            if not (0 < bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high):
+                raise MarketDataError(
+                    "invalid_market_data", f"Некорректные цены OHLC за {bar.trading_date.isoformat()}"
+                )
+        return bars
