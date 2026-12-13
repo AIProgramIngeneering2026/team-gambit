@@ -23,6 +23,7 @@ from tradelab.domain.job import (
 from tradelab.domain.job_lifecycle import JobLifecycle
 from tradelab.domain.job_repository import InMemoryJobRepository
 from tradelab.domain.job_runner import JobRunner
+from tradelab.domain.market_data import MarketDataError
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
 from tradelab.domain.strategy_tool import (
@@ -50,6 +51,9 @@ class RecordingTool:
     def __init__(self):
         self.calls = []
         self.error = None
+
+    def required_bars(self, normalized_params):
+        return normalized_params["window"]
 
     def execute(self, closed_bars, position, normalized_params):
         self.calls.append((closed_bars, position, normalized_params))
@@ -166,12 +170,12 @@ def add_queued_job(repository, config, *, snapshot_id=None):
     return repository.get(JOB_ID)
 
 
-def make_runner(repository, registry, engine=None, *, clock=lambda: NOW):
+def make_runner(repository, registry, engine=None, *, clock=lambda: NOW, market_data=None):
     lifecycle = JobLifecycle(repository)
     if engine is None:
         engine = BacktestEngine(Dispatcher(registry))
     return (
-        JobRunner(lifecycle=lifecycle, registry=registry, engine=engine, clock=clock),
+        JobRunner(lifecycle=lifecycle, registry=registry, engine=engine, clock=clock, market_data=market_data),
         lifecycle,
     )
 
@@ -501,6 +505,37 @@ def test_fresh_missing_snapshot_is_market_data_failure_after_start(
     failed = run(runner, None)
 
     assert_running_failure(failed, "market_data_unavailable")
+    assert failed.snapshot_id is None
+    assert tool.calls == []
+
+
+@pytest.mark.parametrize(
+    ("loaded_at", "expected_code"),
+    [
+        (DEADLINE, "market_data_unavailable"),
+        (DEADLINE + timedelta(seconds=1), "job_timeout"),
+    ],
+    ids=["at-deadline", "after-deadline"],
+)
+def test_supplier_failure_respects_job_deadline(snapshot, registry, tool, loaded_at, expected_code):
+    current_time = NOW
+
+    class FailingMarketData:
+        def load_snapshot(self, ticker, period, *, warmup, as_of):
+            nonlocal current_time
+            current_time = loaded_at
+            raise MarketDataError("market_data_unavailable", "ISS unavailable")
+
+    repository = InMemoryJobRepository()
+    add_queued_job(repository, make_config(snapshot))
+    runner, _ = make_runner(
+        repository, registry, clock=lambda: current_time, market_data=FailingMarketData()
+    )
+
+    failed = run(runner, None)
+
+    assert_running_failure(failed, expected_code, finished_at=loaded_at)
+    assert repository.get(JOB_ID) is failed
     assert failed.snapshot_id is None
     assert tool.calls == []
 
