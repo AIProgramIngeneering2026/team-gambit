@@ -1,16 +1,21 @@
 import io
 import json
+import socket
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from http.client import HTTPResponse
+from threading import Event
 from types import SimpleNamespace
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import pytest
+
+from iss_fake import FakeResponse, HttpFake
 
 from tradelab.domain.backtest import InstrumentMetadata
 from tradelab.domain.backtest_types import BacktestPeriod
@@ -19,7 +24,7 @@ from tradelab.domain.job import JobState
 from tradelab.domain.job_service import JobService
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
-from tradelab.market_data import moex, retry
+from tradelab.market_data import moex, retry, service as service_module
 from tradelab.market_data.service import MarketDataService
 from tradelab.storage.migrate import migrate
 from tradelab.storage.sqlite_job_repository import SQLiteJobRepository
@@ -76,7 +81,7 @@ def moex_job(tmp_path, monkeypatch, contract_cases):
     def run(
         *, unavailable=False, saved_snapshot_id=None, status=200,
         content_types=("application/json; charset=utf-8",), status_sequence=(), retry_after=None,
-        advance_time=None, elapsed=0.0, timeouts=None, truncated=False,
+        advance_time=None, elapsed=0.0, timeouts=None, truncated=False, real_http=False,
     ):
         if saved_snapshot_id is not None:
             repository.compare_and_set(
@@ -114,7 +119,8 @@ def moex_job(tmp_path, monkeypatch, contract_cases):
                 raise HTTPError(request.full_url, code, "ISS", reply.headers, reply)
             return reply
 
-        monkeypatch.setattr(moex, "_open_url", fake_open)
+        if not real_http:
+            monkeypatch.setattr(moex, "_open_url", fake_open)
         main(["--database", str(database), "--job-id", job.id])
         with sqlite3.connect(database) as connection:
             assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 1
@@ -149,6 +155,134 @@ def test_p6_1_worker_persists_supplier_failure_without_a_result(moex_job):
     assert job.state is JobState.FAILED
     assert job.error.code == "market_data_unavailable"
     assert job.snapshot_id is None and job.result is None
+
+
+def test_p6_4_slow_body_obeys_total_budget(moex_job, monkeypatch):
+    run, rows, _ = moex_job
+    body = json.dumps({"candles": {"columns": _COLUMNS, "data": rows[:3]}}).encode()
+    empty = json.dumps({"candles": {"columns": _COLUMNS, "data": []}}).encode()
+    responses = [
+        FakeResponse(body, chunk_size=24, chunk_delay=0.05),
+        FakeResponse(empty),
+    ]
+    monkeypatch.setenv("TRADELAB_MOEX_REQUEST_TIMEOUT", "1")
+    monkeypatch.setenv("TRADELAB_MOEX_TOTAL_TIMEOUT", "0.12")
+
+    with HttpFake(responses) as fake:
+        monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", fake.url)
+        started = monotonic()
+        job = run(real_http=True)
+        elapsed = monotonic() - started
+
+    assert elapsed < 0.6
+    assert len(fake.requests) == 1
+    assert job.state is JobState.FAILED
+    assert job.error.code == "market_data_unavailable"
+    assert job.snapshot_id is None and job.result is None
+
+
+def test_p6_4_slow_headers_obey_total_budget(moex_job, monkeypatch):
+    run, rows, _ = moex_job
+    body = json.dumps({"candles": {"columns": _COLUMNS, "data": rows[:1]}}).encode()
+    monkeypatch.setenv("TRADELAB_MOEX_REQUEST_TIMEOUT", "1")
+    monkeypatch.setenv("TRADELAB_MOEX_TOTAL_TIMEOUT", "0.16")
+
+    with HttpFake([FakeResponse(body, header_delay=0.12)]) as fake:
+        monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", fake.url)
+        started = monotonic()
+        job = run(real_http=True)
+        elapsed = monotonic() - started
+
+    assert elapsed < 0.3
+    assert len(fake.requests) == 1
+    assert job.state is JobState.FAILED
+    assert job.error.code == "market_data_unavailable"
+    assert job.snapshot_id is None and job.result is None
+
+
+def test_p6_4_slow_dns_obeys_total_budget(moex_job, monkeypatch):
+    run, _, _ = moex_job
+    resolver_started = Event()
+    release_resolver = Event()
+    resolver_finished = Event()
+    real_getaddrinfo = socket.getaddrinfo
+
+    def slow_getaddrinfo(host, port, *args, **kwargs):
+        resolver_started.set()
+        try:
+            release_resolver.wait(0.34)
+            return real_getaddrinfo(host, port, *args, **kwargs)
+        finally:
+            resolver_finished.set()
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_getaddrinfo)
+    monkeypatch.setenv("TRADELAB_MOEX_REQUEST_TIMEOUT", "1")
+    monkeypatch.setenv("TRADELAB_MOEX_TOTAL_TIMEOUT", "0.16")
+
+    with HttpFake([FakeResponse(b"{}", status=503)]) as fake:
+        monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", fake.url)
+        started = monotonic()
+        try:
+            job = run(real_http=True)
+        finally:
+            elapsed = monotonic() - started
+            release_resolver.set()
+        assert resolver_started.is_set()
+        assert resolver_finished.wait(1)
+
+    assert elapsed < 0.3
+    assert fake.requests == []
+    assert job.state is JobState.FAILED
+    assert job.error.code == "market_data_unavailable"
+    assert job.snapshot_id is None and job.result is None
+
+
+def test_p6_4_chunked_close_trailers_obey_total_budget(moex_job, monkeypatch):
+    run, _, _ = moex_job
+    body = json.dumps({"candles": {"columns": _COLUMNS, "data": []}}).encode()
+    response = FakeResponse(
+        body,
+        chunked=True,
+        trailers=(("X-First", "1"), ("X-Second", "2")),
+        trailer_delay=0.1,
+    )
+    monkeypatch.setenv("TRADELAB_MOEX_REQUEST_TIMEOUT", "1")
+    monkeypatch.setenv("TRADELAB_MOEX_TOTAL_TIMEOUT", "0.16")
+
+    with HttpFake([response]) as fake:
+        monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", fake.url)
+        started = monotonic()
+        job = run(real_http=True)
+        elapsed = monotonic() - started
+
+    assert elapsed < 0.25
+    assert len(fake.requests) == 1
+    assert job.state is JobState.FAILED
+    assert job.error.code == "market_data_unavailable"
+    assert job.snapshot_id is None and job.result is None
+
+
+def test_p6_5_attempt_timeout_is_retried_within_total_budget(moex_job, monkeypatch):
+    run, rows, _ = moex_job
+    body = json.dumps({"candles": {"columns": _COLUMNS, "data": rows}}).encode()
+    empty = json.dumps({"candles": {"columns": _COLUMNS, "data": []}}).encode()
+    responses = [
+        FakeResponse(body, chunk_size=24, chunk_delay=0.05),
+        FakeResponse(body),
+        FakeResponse(empty),
+    ]
+    monkeypatch.setenv("TRADELAB_MOEX_REQUEST_TIMEOUT", "0.08")
+    monkeypatch.setenv("TRADELAB_MOEX_TOTAL_TIMEOUT", "2")
+    monkeypatch.setenv("TRADELAB_MOEX_MAX_ATTEMPTS", "2")
+
+    with HttpFake(responses) as fake:
+        monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", fake.url)
+        job = run(real_http=True)
+
+    assert len(fake.requests) == 3
+    assert job.state is JobState.COMPLETED
+    assert job.error is None
+    assert job.snapshot_id == job.result.snapshot_id
 
 
 def test_p6_1_worker_does_not_reload_missing_saved_snapshot(moex_job, contract_cases):
@@ -340,3 +474,44 @@ def test_p6_1_snapshot_takes_nearest_closed_warmup_bars(contract_bars, contract_
     )
 
     assert snapshot.bars == (old_history[-1], second, current)
+
+
+def test_p6_4_job_deadline_caps_total_budget(contract_snapshot, monkeypatch):
+    remaining_at_call = []
+    current_time = datetime(2026, 12, 13, 12, tzinfo=UTC)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current_time if tz is None else current_time.astimezone(tz)
+
+    class Provider:
+        def load_candles(self, ticker, from_date, till_date, *, budget):
+            remaining_at_call.append(budget.remaining())
+            return ()
+
+    monkeypatch.setattr(service_module, "datetime", FixedDateTime)
+    monkeypatch.setattr(retry, "monotonic", lambda: 100.0)
+    instrument: InstrumentMetadata = contract_snapshot.instrument
+    service = MarketDataService(Provider(), {instrument.ticker: instrument}, total_timeout=30)
+    deadline_at = current_time + timedelta(seconds=2)
+
+    snapshot = service.load_snapshot(
+        instrument.ticker,
+        BacktestPeriod(contract_snapshot.bars[0].trading_date, contract_snapshot.bars[-1].trading_date),
+        warmup=0,
+        as_of=contract_snapshot.bars[-1].close_time,
+        deadline_at=deadline_at,
+    )
+
+    assert snapshot.bars == ()
+    assert remaining_at_call == [pytest.approx(1.0)]
+    assert remaining_at_call[0] < (deadline_at - current_time).total_seconds()
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
+def test_p6_4_invalid_total_timeout_is_rejected(contract_snapshot, value):
+    instrument: InstrumentMetadata = contract_snapshot.instrument
+
+    with pytest.raises(ValueError, match="Общий таймаут ISS"):
+        MarketDataService(object(), {instrument.ticker: instrument}, total_timeout=value)
