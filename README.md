@@ -86,6 +86,14 @@ uv run python -m tradelab.worker --database jobs.sqlite3 --job-id <id>
 
 Для внешнего GET по умолчанию разрешены три попытки, таймаут попытки 5 секунд и общий бюджет загрузки 30 секунд. Общий бюджет включает чтение медленного тела, страницы и паузы, а также ограничен остатком до `deadline_at` Job. Настройки `TRADELAB_MOEX_MAX_ATTEMPTS`, `TRADELAB_MOEX_TOTAL_TIMEOUT` и `TRADELAB_MOEX_REQUEST_TIMEOUT` описаны в [контракте ISS](docs/market-data-contract.md#повторы).
 
+Все интеграционные и контрактные проверки поставщика запускаются одной командой:
+
+```bash
+uv run pytest -q tests/integration/test_moex_job.py
+```
+
+Тесты поднимают управляемый HTTP fake на свободном локальном порту и проверяют успех, нарушения контракта и содержимого, таймауты и повторы через сохранённый Job. Обращение к настоящему MOEX и учётные данные не нужны. Эта группа входит в `scripts/harness/check.sh` и обязательный `CI / check`.
+
 ## Команда
 
 - Беляев Н. М.

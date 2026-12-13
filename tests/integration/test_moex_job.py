@@ -203,6 +203,68 @@ def test_p6_5_attempt_timeout_is_retried_within_total_budget(moex_job, monkeypat
     assert job.snapshot_id == job.result.snapshot_id
 
 
+def test_p6_6_real_http_fake_success(moex_job, monkeypatch, contract_cases):
+    run, rows, _ = moex_job
+    body = json.dumps({"candles": {"columns": _COLUMNS, "data": rows}}).encode()
+    empty = json.dumps({"candles": {"columns": _COLUMNS, "data": []}}).encode()
+
+    with HttpFake([FakeResponse(body), FakeResponse(empty)]) as fake:
+        monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", fake.url)
+        job = run(real_http=True)
+
+    assert job.state is JobState.COMPLETED
+    assert job.error is None
+    assert job.snapshot_id == job.result.snapshot_id
+    expected = next(case for case in contract_cases["backtests"] if case["strategy"] == "buy_and_hold")
+    assert job.result.metrics.final_equity == Decimal(expected["expected_final_equity"])
+    urls = [urlsplit(request) for request in fake.requests]
+    ticker = contract_cases["instrument"]["ticker"]
+    assert [url.path for url in urls] == [
+        f"/iss/engines/stock/markets/shares/securities/{ticker}/candles.json"
+    ] * 2
+    assert [parse_qs(url.query)["start"] for url in urls] == [["0"], [str(len(rows))]]
+
+
+@pytest.mark.parametrize(("status", "headers", "expected_code"), [
+    (200, (), "invalid_market_data"),
+    (200, (("Content-Type", "text/plain"),), "invalid_market_data"),
+    (200, (("Content-Type", "application/json"), ("Content-Type", "text/plain")), "invalid_market_data"),
+    (404, (("Content-Type", "application/json"),), "invalid_market_data"),
+    (503, (("Content-Type", "application/json"),), "market_data_unavailable"),
+], ids=["missing-content-type", "wrong-content-type", "duplicate-content-type", "404", "503"])
+def test_p6_6_real_http_fake_contract_failures_reach_job(
+    moex_job, monkeypatch, status, headers, expected_code
+):
+    run, rows, _ = moex_job
+    body = json.dumps({"candles": {"columns": _COLUMNS, "data": rows}}).encode()
+
+    with HttpFake([FakeResponse(body, status=status, headers=headers)]) as fake:
+        monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", fake.url)
+        job = run(real_http=True)
+
+    assert len(fake.requests) == 1
+    assert job.state is JobState.FAILED
+    assert job.error.code == expected_code
+    assert job.snapshot_id is None and job.result is None
+
+
+def test_p6_6_real_http_fake_inverted_ohlc_fails_job(moex_job, monkeypatch):
+    run, rows, _ = moex_job
+    rows[0][_COLUMNS.index("high")] = 9
+    assert rows[0][_COLUMNS.index("low")] == 10
+    body = json.dumps({"candles": {"columns": _COLUMNS, "data": rows}}).encode()
+    empty = json.dumps({"candles": {"columns": _COLUMNS, "data": []}}).encode()
+
+    with HttpFake([FakeResponse(body), FakeResponse(empty)]) as fake:
+        monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", fake.url)
+        job = run(real_http=True)
+
+    assert len(fake.requests) == 2
+    assert job.state is JobState.FAILED
+    assert job.error.code == "invalid_market_data"
+    assert job.snapshot_id is None and job.result is None
+
+
 def test_p6_1_worker_does_not_reload_missing_saved_snapshot(moex_job, contract_cases):
     run, _, calls = moex_job
     expected_id = contract_cases["snapshot_id"]
