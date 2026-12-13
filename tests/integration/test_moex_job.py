@@ -1,10 +1,12 @@
 import io
 import json
+import socket
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from http.client import HTTPResponse
+from threading import Event
 from types import SimpleNamespace
 from time import monotonic
 from urllib.error import HTTPError, URLError
@@ -194,6 +196,43 @@ def test_p6_4_slow_headers_obey_total_budget(moex_job, monkeypatch):
 
     assert elapsed < 0.3
     assert len(fake.requests) == 1
+    assert job.state is JobState.FAILED
+    assert job.error.code == "market_data_unavailable"
+    assert job.snapshot_id is None and job.result is None
+
+
+def test_p6_4_slow_dns_obeys_total_budget(moex_job, monkeypatch):
+    run, _, _ = moex_job
+    resolver_started = Event()
+    release_resolver = Event()
+    resolver_finished = Event()
+    real_getaddrinfo = socket.getaddrinfo
+
+    def slow_getaddrinfo(host, port, *args, **kwargs):
+        resolver_started.set()
+        try:
+            release_resolver.wait(0.34)
+            return real_getaddrinfo(host, port, *args, **kwargs)
+        finally:
+            resolver_finished.set()
+
+    monkeypatch.setattr(socket, "getaddrinfo", slow_getaddrinfo)
+    monkeypatch.setenv("TRADELAB_MOEX_REQUEST_TIMEOUT", "1")
+    monkeypatch.setenv("TRADELAB_MOEX_TOTAL_TIMEOUT", "0.16")
+
+    with HttpFake([FakeResponse(b"{}", status=503)]) as fake:
+        monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", fake.url)
+        started = monotonic()
+        try:
+            job = run(real_http=True)
+        finally:
+            elapsed = monotonic() - started
+            release_resolver.set()
+        assert resolver_started.is_set()
+        assert resolver_finished.wait(1)
+
+    assert elapsed < 0.3
+    assert fake.requests == []
     assert job.state is JobState.FAILED
     assert job.error.code == "market_data_unavailable"
     assert job.snapshot_id is None and job.result is None

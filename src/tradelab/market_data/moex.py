@@ -1,11 +1,12 @@
 import json
 import math
+import socket
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from http.client import HTTPConnection, HTTPException, HTTPSConnection, IncompleteRead
-from socket import SHUT_RDWR
 from ssl import SSLError
-from threading import Timer
+from threading import Event, Thread, Timer
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from urllib.request import Request
@@ -26,10 +27,76 @@ def _abort_connection(connection: HTTPConnection) -> None:
     sock = connection.sock
     if sock is not None:
         try:
-            sock.shutdown(SHUT_RDWR)
+            sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
     connection.close()
+
+
+def _resolve_host(host: str, port: int, timeout: float):
+    finished = Event()
+    resolved = []
+    errors = []
+
+    def resolve() -> None:
+        try:
+            resolved.append(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except Exception as error:
+            errors.append(error)
+        finally:
+            finished.set()
+
+    resolver = Thread(target=resolve, daemon=True)
+    resolver.start()
+    if not finished.wait(timeout):
+        raise TimeoutError("Истёк таймаут разрешения имени ISS")
+    resolver.join()
+    if errors:
+        raise errors[0]
+    if not resolved or not resolved[0]:
+        raise OSError("DNS не вернул адреса ISS")
+    return resolved[0]
+
+
+class _ResolvedConnectionMixin:
+    def __init__(self, host: str, port: int, *, addresses, deadline: float) -> None:
+        self._addresses = addresses
+        self._deadline = deadline
+        super().__init__(host, port=port, timeout=self._remaining())
+
+    def _remaining(self) -> float:
+        remaining = self._deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Истёк таймаут соединения с ISS")
+        return remaining
+
+    def connect(self) -> None:
+        last_error = None
+        for family, socktype, proto, _, address in self._addresses:
+            sock = socket.socket(family, socktype, proto)
+            self.sock = sock
+            try:
+                sock.settimeout(self._remaining())
+                sock.connect(address)
+                return
+            except OSError as error:
+                last_error = error
+                self.sock = None
+                sock.close()
+        if last_error is not None:
+            raise last_error
+        raise OSError("DNS не вернул адреса ISS")
+
+
+class _ResolvedHTTPConnection(_ResolvedConnectionMixin, HTTPConnection):
+    pass
+
+
+class _ResolvedHTTPSConnection(_ResolvedConnectionMixin, HTTPSConnection):
+    def connect(self) -> None:
+        super().connect()
+        self.sock.settimeout(self._remaining())
+        self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
 
 
 class _ConnectionResponse:
@@ -60,10 +127,18 @@ def _open_url(request: Request, *, timeout: float) -> _ConnectionResponse:
     parsed = urlsplit(request.full_url)
     if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
         raise ValueError("Адрес ISS должен использовать HTTP или HTTPS")
-    connection_type = HTTPSConnection if parsed.scheme == "https" else HTTPConnection
+    deadline = monotonic() + timeout
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    connection = connection_type(parsed.hostname, port=port, timeout=timeout)
-    timer = Timer(timeout, _abort_connection, args=(connection,))
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Истёк таймаут соединения с ISS")
+    addresses = _resolve_host(parsed.hostname, port, remaining)
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Истёк таймаут соединения с ISS")
+    connection_type = _ResolvedHTTPSConnection if parsed.scheme == "https" else _ResolvedHTTPConnection
+    connection = connection_type(parsed.hostname, port=port, addresses=addresses, deadline=deadline)
+    timer = Timer(remaining, _abort_connection, args=(connection,))
     timer.daemon = True
     timer.start()
     try:
