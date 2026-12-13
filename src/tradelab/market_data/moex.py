@@ -23,8 +23,8 @@ _MAX_PAGE_BYTES = 1_048_576
 _TEMPORARY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 
 
-def _abort_connection(connection: HTTPConnection) -> None:
-    sock = connection.sock
+def _abort_connection(connection: HTTPConnection, response_sockets: list) -> None:
+    sock = connection.sock or (response_sockets[0] if response_sockets else None)
     if sock is not None:
         try:
             sock.shutdown(socket.SHUT_RDWR)
@@ -138,13 +138,18 @@ def _open_url(request: Request, *, timeout: float) -> _ConnectionResponse:
         raise TimeoutError("Истёк таймаут соединения с ISS")
     connection_type = _ResolvedHTTPSConnection if parsed.scheme == "https" else _ResolvedHTTPConnection
     connection = connection_type(parsed.hostname, port=port, addresses=addresses, deadline=deadline)
-    timer = Timer(remaining, _abort_connection, args=(connection,))
+    response_sockets = []
+    timer = Timer(remaining, _abort_connection, args=(connection, response_sockets))
     timer.daemon = True
     timer.start()
     try:
         path = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
         connection.request(request.get_method(), path, headers=dict(request.header_items()))
         response = connection.getresponse()
+        raw = getattr(response.fp, "raw", None)
+        response_socket = getattr(raw, "_sock", None)
+        if response_socket is not None:
+            response_sockets.append(response_socket)
     except BaseException:
         timer.cancel()
         connection.close()

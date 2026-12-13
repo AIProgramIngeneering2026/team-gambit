@@ -12,6 +12,9 @@ class FakeResponse:
     header_delay: float = 0
     chunk_size: int | None = None
     chunk_delay: float = 0
+    chunked: bool = False
+    trailers: tuple[tuple[str, str], ...] = ()
+    trailer_delay: float = 0
 
 
 class _Server(ThreadingHTTPServer):
@@ -24,11 +27,17 @@ class _Handler(BaseHTTPRequestHandler):
         index = len(self.server.requests)
         self.server.requests.append(self.path)
         reply = self.server.responses[min(index, len(self.server.responses) - 1)]
+        protocol = "HTTP/1.1" if reply.chunked else "HTTP/1.0"
+        self.protocol_version = protocol
+        if reply.chunked:
+            framing = (("Transfer-Encoding", "chunked"), ("Connection", "close"))
+        else:
+            framing = (("Content-Length", str(len(reply.body))),)
+        headers = (*reply.headers, *framing)
         try:
             if reply.header_delay:
-                self.wfile.write(f"HTTP/1.0 {reply.status} ISS\r\n".encode())
+                self.wfile.write(f"{protocol} {reply.status} ISS\r\n".encode())
                 self.wfile.flush()
-                headers = (*reply.headers, ("Content-Length", str(len(reply.body))))
                 for name, value in headers:
                     sleep(reply.header_delay)
                     self.wfile.write(f"{name}: {value}\r\n".encode())
@@ -38,9 +47,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             else:
                 self.send_response(reply.status)
-                for name, value in reply.headers:
+                for name, value in headers:
                     self.send_header(name, value)
-                self.send_header("Content-Length", len(reply.body))
                 self.end_headers()
         except OSError:
             return
@@ -48,11 +56,27 @@ class _Handler(BaseHTTPRequestHandler):
         for offset in range(0, len(reply.body), chunk_size):
             if reply.chunk_delay:
                 sleep(reply.chunk_delay)
+            chunk = reply.body[offset:offset + chunk_size]
+            if reply.chunked:
+                chunk = f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n"
             try:
-                self.wfile.write(reply.body[offset:offset + chunk_size])
+                self.wfile.write(chunk)
                 self.wfile.flush()
             except OSError:
                 break
+        if reply.chunked:
+            try:
+                self.wfile.write(b"0\r\n")
+                self.wfile.flush()
+                for name, value in reply.trailers:
+                    sleep(reply.trailer_delay)
+                    self.wfile.write(f"{name}: {value}\r\n".encode())
+                    self.wfile.flush()
+                sleep(reply.trailer_delay)
+                self.wfile.write(b"\r\n")
+                self.wfile.flush()
+            except OSError:
+                return
 
     def log_message(self, format, *args):
         pass
