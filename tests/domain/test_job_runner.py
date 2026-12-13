@@ -166,12 +166,15 @@ def add_queued_job(repository, config, *, snapshot_id=None):
     return repository.get(JOB_ID)
 
 
-def make_runner(repository, registry, engine=None, *, clock=lambda: NOW):
+def make_runner(repository, registry, engine=None, *, clock=lambda: NOW, market_data=None):
     lifecycle = JobLifecycle(repository)
     if engine is None:
         engine = BacktestEngine(Dispatcher(registry))
     return (
-        JobRunner(lifecycle=lifecycle, registry=registry, engine=engine, clock=clock),
+        JobRunner(
+            lifecycle=lifecycle, registry=registry, engine=engine, clock=clock,
+            market_data=market_data,
+        ),
         lifecycle,
     )
 
@@ -502,6 +505,35 @@ def test_fresh_missing_snapshot_is_market_data_failure_after_start(
 
     assert_running_failure(failed, "market_data_unavailable")
     assert failed.snapshot_id is None
+    assert tool.calls == []
+
+
+def test_market_data_receives_job_deadline_and_late_snapshot_is_discarded(
+    snapshot, registry, tool
+):
+    repository = InMemoryJobRepository()
+    config = replace(
+        make_config(snapshot),
+        strategy=StrategySpec("buy_and_hold", "1.0.0", NormalizedParams({})),
+    )
+    add_queued_job(repository, config)
+    calls = []
+    terminal = []
+
+    class Source:
+        def load_snapshot(self, ticker, period, *, warmup, as_of, deadline_at):
+            calls.append((as_of, deadline_at))
+            terminal.append(lifecycle.cancel(JOB_ID, NOW))
+            return snapshot
+
+    runner, lifecycle = make_runner(repository, registry, market_data=Source())
+
+    returned = run(runner, None)
+
+    assert calls == [(NOW, DEADLINE)]
+    assert returned is terminal[0]
+    assert returned.state is JobState.CANCELED
+    assert returned.snapshot_id is None and returned.result is None
     assert tool.calls == []
 
 

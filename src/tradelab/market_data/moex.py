@@ -98,7 +98,7 @@ class MoexCandleProvider:
             })
             url = f"{self.base_url}{path}?{query}"
             payload = request_with_retries(
-                lambda timeout: self._get(url, timeout),
+                lambda timeout: self._get(url, timeout, budget),
                 budget=budget,
                 timeout=self.timeout,
                 max_attempts=self.max_attempts,
@@ -113,7 +113,15 @@ class MoexCandleProvider:
                     raise MarketDataError("invalid_market_data", "ISS вернул дубль или свечу вне диапазона")
                 by_date[day] = candle
 
-    def _get(self, url: str, timeout: float) -> bytes:
+    def _get(self, url: str, timeout: float, budget: RequestBudget) -> bytes:
+        attempt_budget = RequestBudget.start(timeout)
+
+        def remaining() -> float:
+            try:
+                return attempt_budget.remaining()
+            except MarketDataError as error:
+                raise IssTemporaryError("Истёк таймаут попытки запроса ISS") from error
+
         request = Request(url, headers={"Accept": "application/json"})
         try:
             with _open_url(request, timeout=timeout) as response:
@@ -123,10 +131,20 @@ class MoexCandleProvider:
                     raise MarketDataError(
                         "invalid_market_data", "ISS не вернул единственный Content-Type application/json"
                     )
-                payload = response.read(_MAX_PAGE_BYTES + 1)
-                if len(payload) > _MAX_PAGE_BYTES:
-                    raise MarketDataError("invalid_market_data", "Ответ ISS превышает допустимый размер")
-                # Ограниченное read() при раннем EOF может не вызвать IncompleteRead.
+                payload = bytearray()
+                while True:
+                    read_timeout = remaining()
+                    raw = getattr(response.fp, "raw", None)
+                    sock = getattr(raw, "_sock", None)
+                    if sock is not None:
+                        sock.settimeout(read_timeout)
+                    chunk = response.read1(min(16_384, _MAX_PAGE_BYTES + 1 - len(payload)))
+                    remaining()
+                    if not chunk:
+                        break
+                    payload.extend(chunk)
+                    if len(payload) > _MAX_PAGE_BYTES:
+                        raise MarketDataError("invalid_market_data", "Ответ ISS превышает допустимый размер")
                 if response.length:
                     raise IssTemporaryError("Нет полного ответа от ISS")
         except HTTPError as error:
@@ -143,4 +161,5 @@ class MoexCandleProvider:
             raise IssTemporaryError("Нет полного ответа от ISS") from error
         except HTTPException as error:
             raise MarketDataError("invalid_market_data", "Некорректный HTTP-ответ ISS") from error
-        return payload
+        budget.remaining()
+        return bytes(payload)
