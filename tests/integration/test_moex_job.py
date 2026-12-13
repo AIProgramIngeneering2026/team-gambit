@@ -238,6 +238,31 @@ def test_p6_4_slow_dns_obeys_total_budget(moex_job, monkeypatch):
     assert job.snapshot_id is None and job.result is None
 
 
+def test_p6_4_chunked_close_trailers_obey_total_budget(moex_job, monkeypatch):
+    run, _, _ = moex_job
+    body = json.dumps({"candles": {"columns": _COLUMNS, "data": []}}).encode()
+    response = FakeResponse(
+        body,
+        chunked=True,
+        trailers=(("X-First", "1"), ("X-Second", "2")),
+        trailer_delay=0.1,
+    )
+    monkeypatch.setenv("TRADELAB_MOEX_REQUEST_TIMEOUT", "1")
+    monkeypatch.setenv("TRADELAB_MOEX_TOTAL_TIMEOUT", "0.16")
+
+    with HttpFake([response]) as fake:
+        monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", fake.url)
+        started = monotonic()
+        job = run(real_http=True)
+        elapsed = monotonic() - started
+
+    assert elapsed < 0.25
+    assert len(fake.requests) == 1
+    assert job.state is JobState.FAILED
+    assert job.error.code == "market_data_unavailable"
+    assert job.snapshot_id is None and job.result is None
+
+
 def test_p6_5_attempt_timeout_is_retried_within_total_budget(moex_job, monkeypatch):
     run, rows, _ = moex_job
     body = json.dumps({"candles": {"columns": _COLUMNS, "data": rows}}).encode()
