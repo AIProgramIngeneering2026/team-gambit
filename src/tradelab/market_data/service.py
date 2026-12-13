@@ -1,0 +1,46 @@
+from collections.abc import Mapping
+from datetime import date, datetime, timedelta
+from typing import Protocol
+from uuid import uuid4
+
+from tradelab.domain.backtest import InstrumentMetadata, MarketSnapshot
+from tradelab.domain.backtest_types import BacktestPeriod
+from tradelab.domain.market_data import MarketDataError
+from tradelab.domain.strategy_tool import Candle
+
+
+_HISTORY_START = date(1990, 1, 1)
+
+
+class MarketDataProvider(Protocol):
+    def load_candles(self, ticker: str, start: date, end: date) -> tuple[Candle, ...]: ...
+
+
+class MarketDataService:
+    def __init__(self, provider: MarketDataProvider, instruments: Mapping[str, InstrumentMetadata]) -> None:
+        self._provider = provider
+        self._instruments = dict(instruments)
+
+    def load_snapshot(
+        self, ticker: str, period: BacktestPeriod, *, warmup: int, as_of: datetime
+    ) -> MarketSnapshot:
+        instrument = self._instruments.get(ticker)
+        if instrument is None:
+            raise MarketDataError("market_data_unavailable", "Нет настроенных метаданных инструмента")
+
+        bars = self._closed_bars(ticker, period.start, period.end, as_of)
+        history: list[Candle] = []
+        boundary = period.start
+        step = max(30, 2 * warmup)
+        while len(history) < warmup and boundary > _HISTORY_START:
+            start = boundary - timedelta(days=min(step, (boundary - _HISTORY_START).days))
+            earlier = self._closed_bars(ticker, start, boundary - timedelta(days=1), as_of)
+            history = earlier + history
+            boundary = start
+            step *= 2
+        if warmup:
+            bars = history[-warmup:] + bars
+        return MarketSnapshot(str(uuid4()), instrument, tuple(bars))
+
+    def _closed_bars(self, ticker: str, start: date, end: date, as_of: datetime) -> list[Candle]:
+        return [bar for bar in self._provider.load_candles(ticker, start, end) if bar.close_time <= as_of]
