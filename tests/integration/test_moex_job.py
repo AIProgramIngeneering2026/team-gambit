@@ -16,6 +16,7 @@ from tradelab.domain.backtest_types import BacktestPeriod
 from tradelab.domain.instrument_catalog import InMemoryInstrumentCatalog
 from tradelab.domain.job import JobState
 from tradelab.domain.job_service import JobService
+from tradelab.domain.market_data import MarketDataError
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
 from tradelab.market_data import moex
@@ -214,3 +215,39 @@ def test_p6_1_snapshot_takes_nearest_closed_warmup_bars(contract_bars, contract_
     )
 
     assert snapshot.bars == (old_history[-1], second, current)
+
+
+def test_p6_3_valid_iss_response_with_inverted_ohlc_fails_job(moex_job):
+    run, rows, calls = moex_job
+    rows[0][_COLUMNS.index("high")] = 9
+    assert rows[0][_COLUMNS.index("low")] == 10
+
+    job = run()
+
+    assert calls == [0, 3, 6, 7]
+    assert job.state is JobState.FAILED
+    assert job.error.code == "invalid_market_data"
+    assert job.snapshot_id is None and job.result is None
+
+
+@pytest.mark.parametrize("valid_ohlc", [True, False], ids=["valid", "inverted"])
+def test_p6_3_checks_ohlc_before_excluding_open_bars(contract_bars, contract_snapshot, valid_ohlc):
+    first, second, current = contract_bars[:3]
+    if not valid_ohlc:
+        current = replace(current, high=current.low - Decimal("1"))
+
+    class Provider:
+        def load_candles(self, ticker, start, end):
+            return first, second, current
+
+    instrument = contract_snapshot.instrument
+    service = MarketDataService(Provider(), {instrument.ticker: instrument})
+    period = BacktestPeriod(first.trading_date, current.trading_date)
+
+    if valid_ohlc:
+        snapshot = service.load_snapshot(instrument.ticker, period, warmup=0, as_of=current.open_time)
+        assert snapshot.bars == (first, second)
+    else:
+        with pytest.raises(MarketDataError) as error:
+            service.load_snapshot(instrument.ticker, period, warmup=0, as_of=current.open_time)
+        assert error.value.code == "invalid_market_data"
