@@ -2,11 +2,13 @@ import json
 import math
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from http.client import HTTPException, IncompleteRead
+from http.client import HTTPConnection, HTTPException, HTTPSConnection, IncompleteRead
+from socket import SHUT_RDWR
 from ssl import SSLError
+from threading import Timer
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from urllib.request import Request
 
 from tradelab.domain.market_data import MarketDataError
 from tradelab.domain.strategy_tool import Candle
@@ -20,12 +22,60 @@ _MAX_PAGE_BYTES = 1_048_576
 _TEMPORARY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 
 
-class _RejectRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+def _abort_connection(connection: HTTPConnection) -> None:
+    sock = connection.sock
+    if sock is not None:
+        try:
+            sock.shutdown(SHUT_RDWR)
+        except OSError:
+            pass
+    connection.close()
 
 
-_open_url = build_opener(_RejectRedirect()).open
+class _ConnectionResponse:
+    def __init__(self, response, connection: HTTPConnection, timer: Timer) -> None:
+        self._response = response
+        self._connection = connection
+        self._timer = timer
+
+    def __getattr__(self, name):
+        return getattr(self._response, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    def close(self) -> None:
+        self._timer.cancel()
+        try:
+            self._response.close()
+        finally:
+            self._connection.close()
+            self._timer.join()
+
+
+def _open_url(request: Request, *, timeout: float) -> _ConnectionResponse:
+    parsed = urlsplit(request.full_url)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
+        raise ValueError("Адрес ISS должен использовать HTTP или HTTPS")
+    connection_type = HTTPSConnection if parsed.scheme == "https" else HTTPConnection
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    connection = connection_type(parsed.hostname, port=port, timeout=timeout)
+    timer = Timer(timeout, _abort_connection, args=(connection,))
+    timer.daemon = True
+    timer.start()
+    try:
+        path = urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+        connection.request(request.get_method(), path, headers=dict(request.header_items()))
+        response = connection.getresponse()
+    except BaseException:
+        timer.cancel()
+        connection.close()
+        timer.join()
+        raise
+    return _ConnectionResponse(response, connection, timer)
 
 
 def _check_status(status: int, retry_after: str | None) -> None:

@@ -12,6 +12,7 @@ from tradelab.domain.strategy_tool import Candle
 from .retry import DEFAULT_BUDGET_SECONDS, RequestBudget
 
 _HISTORY_START = date(1990, 1, 1)
+_JOB_DEADLINE_RESERVE_SECONDS = 1.0
 
 
 class MarketDataProvider(Protocol):
@@ -42,9 +43,11 @@ class MarketDataService:
         timeout = self._total_timeout
         if deadline_at is not None:
             job_remaining = (deadline_at - datetime.now(UTC)).total_seconds()
-            if job_remaining <= 0:
-                raise MarketDataError("market_data_unavailable", "Срок загрузки данных для Job уже истёк")
-            timeout = min(timeout, job_remaining)
+            if job_remaining <= _JOB_DEADLINE_RESERVE_SECONDS:
+                raise MarketDataError(
+                    "market_data_unavailable", "В сроке Job не остаётся времени на загрузку и сохранение ошибки"
+                )
+            timeout = min(timeout, job_remaining - _JOB_DEADLINE_RESERVE_SECONDS)
         budget = RequestBudget.start(timeout)
         bars = self._closed_bars(ticker, period.start, period.end, as_of, budget)
         history: list[Candle] = []
