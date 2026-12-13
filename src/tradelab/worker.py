@@ -11,6 +11,7 @@ from tradelab.domain.job_runner import JobRunner
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
 from tradelab.market_data.moex import MoexCandleProvider
+from tradelab.market_data.retry import DEFAULT_BUDGET_SECONDS
 from tradelab.market_data.service import MarketDataService
 from tradelab.storage.sqlite_job_repository import SQLiteJobRepository
 
@@ -41,13 +42,18 @@ def main(argv: list[str] | None = None) -> None:
     provider = MoexCandleProvider(
         os.environ.get("TRADELAB_MOEX_BASE_URL", "https://iss.moex.com"),
         float(os.environ.get("TRADELAB_MOEX_REQUEST_TIMEOUT", "5")),
+        max_attempts=int(os.environ.get("TRADELAB_MOEX_MAX_ATTEMPTS", "3")),
     )
     instruments = _read_instruments(os.environ.get("TRADELAB_INSTRUMENTS", "{}"))
     runner = JobRunner(
         lifecycle=JobLifecycle(SQLiteJobRepository(args.database)),
         registry=registry,
         engine=BacktestEngine(Dispatcher(registry)),
-        market_data=MarketDataService(provider, instruments),
+        market_data=MarketDataService(
+            provider,
+            instruments,
+            total_timeout=float(os.environ.get("TRADELAB_MOEX_TOTAL_TIMEOUT", str(DEFAULT_BUDGET_SECONDS))),
+        ),
     )
     now = datetime.now(UTC)
     deadline = now + timedelta(minutes=5)

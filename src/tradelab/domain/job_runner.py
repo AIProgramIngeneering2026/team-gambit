@@ -103,7 +103,8 @@ class JobRunner:
                     baseline.required_bars(config.baseline.normalized_params),
                 ) - 1
                 snapshot = self._market_data.load_snapshot(
-                    config.ticker, config.period, warmup=warmup, as_of=now
+                    config.ticker, config.period, warmup=warmup, as_of=now,
+                    deadline_at=deadline_at,
                 )
             except MarketDataError as error:
                 load_failure = JobFailure(error.code, str(error))

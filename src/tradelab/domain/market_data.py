@@ -15,5 +15,6 @@ class MarketDataError(Exception):
 
 class MarketDataSource(Protocol):
     def load_snapshot(
-        self, ticker: str, period: BacktestPeriod, *, warmup: int, as_of: datetime
+        self, ticker: str, period: BacktestPeriod, *, warmup: int, as_of: datetime,
+        deadline_at: datetime | None = None,
     ) -> MarketSnapshot: ...

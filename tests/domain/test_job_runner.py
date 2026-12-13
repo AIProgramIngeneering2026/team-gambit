@@ -175,7 +175,10 @@ def make_runner(repository, registry, engine=None, *, clock=lambda: NOW, market_
     if engine is None:
         engine = BacktestEngine(Dispatcher(registry))
     return (
-        JobRunner(lifecycle=lifecycle, registry=registry, engine=engine, clock=clock, market_data=market_data),
+        JobRunner(
+            lifecycle=lifecycle, registry=registry, engine=engine, clock=clock,
+            market_data=market_data,
+        ),
         lifecycle,
     )
 
@@ -509,6 +512,35 @@ def test_fresh_missing_snapshot_is_market_data_failure_after_start(
     assert tool.calls == []
 
 
+def test_market_data_receives_job_deadline_and_late_snapshot_is_discarded(
+    snapshot, registry, tool
+):
+    repository = InMemoryJobRepository()
+    config = replace(
+        make_config(snapshot),
+        strategy=StrategySpec("buy_and_hold", "1.0.0", NormalizedParams({})),
+    )
+    add_queued_job(repository, config)
+    calls = []
+    terminal = []
+
+    class Source:
+        def load_snapshot(self, ticker, period, *, warmup, as_of, deadline_at):
+            calls.append((as_of, deadline_at))
+            terminal.append(lifecycle.cancel(JOB_ID, NOW))
+            return snapshot
+
+    runner, lifecycle = make_runner(repository, registry, market_data=Source())
+
+    returned = run(runner, None)
+
+    assert calls == [(NOW, DEADLINE)]
+    assert returned is terminal[0]
+    assert returned.state is JobState.CANCELED
+    assert returned.snapshot_id is None and returned.result is None
+    assert tool.calls == []
+
+
 @pytest.mark.parametrize(
     ("loaded_at", "expected_code"),
     [
@@ -521,13 +553,17 @@ def test_supplier_failure_respects_job_deadline(snapshot, registry, tool, loaded
     current_time = NOW
 
     class FailingMarketData:
-        def load_snapshot(self, ticker, period, *, warmup, as_of):
+        def load_snapshot(self, ticker, period, *, warmup, as_of, deadline_at):
             nonlocal current_time
             current_time = loaded_at
             raise MarketDataError("market_data_unavailable", "ISS unavailable")
 
     repository = InMemoryJobRepository()
-    add_queued_job(repository, make_config(snapshot))
+    config = replace(
+        make_config(snapshot),
+        strategy=StrategySpec("buy_and_hold", "1.0.0", NormalizedParams({})),
+    )
+    add_queued_job(repository, config)
     runner, _ = make_runner(
         repository, registry, clock=lambda: current_time, market_data=FailingMarketData()
     )
