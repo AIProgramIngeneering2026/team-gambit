@@ -23,6 +23,7 @@ from tradelab.domain.job import (
 from tradelab.domain.job_lifecycle import JobLifecycle
 from tradelab.domain.job_repository import InMemoryJobRepository
 from tradelab.domain.job_runner import JobRunner
+from tradelab.domain.market_data import MarketDataError
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
 from tradelab.domain.strategy_tool import (
@@ -50,6 +51,9 @@ class RecordingTool:
     def __init__(self):
         self.calls = []
         self.error = None
+
+    def required_bars(self, normalized_params):
+        return normalized_params["window"]
 
     def execute(self, closed_bars, position, normalized_params):
         self.calls.append((closed_bars, position, normalized_params))
@@ -534,6 +538,41 @@ def test_market_data_receives_job_deadline_and_late_snapshot_is_discarded(
     assert returned is terminal[0]
     assert returned.state is JobState.CANCELED
     assert returned.snapshot_id is None and returned.result is None
+    assert tool.calls == []
+
+
+@pytest.mark.parametrize(
+    ("loaded_at", "expected_code"),
+    [
+        (DEADLINE, "market_data_unavailable"),
+        (DEADLINE + timedelta(seconds=1), "job_timeout"),
+    ],
+    ids=["at-deadline", "after-deadline"],
+)
+def test_supplier_failure_respects_job_deadline(snapshot, registry, tool, loaded_at, expected_code):
+    current_time = NOW
+
+    class FailingMarketData:
+        def load_snapshot(self, ticker, period, *, warmup, as_of, deadline_at):
+            nonlocal current_time
+            current_time = loaded_at
+            raise MarketDataError("market_data_unavailable", "ISS unavailable")
+
+    repository = InMemoryJobRepository()
+    config = replace(
+        make_config(snapshot),
+        strategy=StrategySpec("buy_and_hold", "1.0.0", NormalizedParams({})),
+    )
+    add_queued_job(repository, config)
+    runner, _ = make_runner(
+        repository, registry, clock=lambda: current_time, market_data=FailingMarketData()
+    )
+
+    failed = run(runner, None)
+
+    assert_running_failure(failed, expected_code, finished_at=loaded_at)
+    assert repository.get(JOB_ID) is failed
+    assert failed.snapshot_id is None
     assert tool.calls == []
 
 

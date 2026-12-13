@@ -64,4 +64,9 @@ class MarketDataService:
         self, ticker: str, start: date, end: date, as_of: datetime, budget: RequestBudget
     ) -> list[Candle]:
         candles = self._provider.load_candles(ticker, start, end, budget=budget)
+        for bar in candles:
+            if not (0 < bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high):
+                raise MarketDataError(
+                    "invalid_market_data", f"Некорректные цены OHLC за {bar.trading_date.isoformat()}"
+                )
         return [bar for bar in candles if bar.close_time <= as_of]
