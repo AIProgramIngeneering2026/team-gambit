@@ -96,6 +96,7 @@ class JobRunner:
             deadline_at=deadline_at,
         )
         if snapshot is None and self._market_data is not None:
+            load_failure = None
             try:
                 warmup = max(
                     strategy.required_bars(config.strategy.normalized_params),
@@ -105,18 +106,15 @@ class JobRunner:
                     config.ticker, config.period, warmup=warmup, as_of=now
                 )
             except MarketDataError as error:
-                return self._fail_late_aware(
-                    job_id, worker_id, JobFailure(error.code, str(error)), self._clock()
-                )
+                load_failure = JobFailure(error.code, str(error))
             except Exception:
-                return self._fail_late_aware(
-                    job_id, worker_id,
-                    JobFailure("internal_error", "Неожиданная ошибка загрузки рыночных данных"),
-                    self._clock(),
-                )
+                load_failure = JobFailure("internal_error", "Неожиданная ошибка загрузки рыночных данных")
+
             loaded_at = self._clock()
             if loaded_at > deadline_at:
-                return self._fail_late_aware(job_id, worker_id, _TIMEOUT_FAILURE, loaded_at)
+                load_failure = _TIMEOUT_FAILURE
+            if load_failure is not None:
+                return self._fail_late_aware(job_id, worker_id, load_failure, loaded_at)
         if snapshot is None:
             return self._fail_late_aware(
                 job_id,
