@@ -2,10 +2,11 @@ import json
 import math
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
+from ssl import SSLError
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from tradelab.domain.market_data import MarketDataError
 from tradelab.domain.strategy_tool import Candle
@@ -14,6 +15,31 @@ from tradelab.domain.strategy_tool import Candle
 _MOSCOW = timezone(timedelta(hours=3))
 _FIELDS = ("begin", "end", "open", "high", "low", "close", "volume")
 _MAX_PAGE_BYTES = 1_048_576
+_TEMPORARY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+class IssTemporaryError(MarketDataError):
+    def __init__(
+        self, message: str, *, status: int | None = None, retry_after: str | None = None
+    ) -> None:
+        super().__init__("market_data_unavailable", message)
+        self.status = status
+        self.retry_after = retry_after
+
+
+class _RejectRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_open_url = build_opener(_RejectRedirect()).open
+
+
+def _check_status(status: int, retry_after: str | None) -> None:
+    if status in _TEMPORARY_STATUSES:
+        raise IssTemporaryError(f"ISS вернул HTTP {status}", status=status, retry_after=retry_after)
+    if status != 200:
+        raise MarketDataError("invalid_market_data", f"Неожиданный статус ISS: {status}")
 
 
 def _decimal(value: object) -> Decimal:
@@ -82,16 +108,31 @@ class MoexCandleProvider:
     def _get(self, url: str) -> bytes:
         request = Request(url, headers={"Accept": "application/json"})
         try:
-            with urlopen(request, timeout=self.timeout) as response:
-                if response.status != 200:
-                    raise MarketDataError("invalid_market_data", f"Неожиданный статус ISS: {response.status}")
+            with _open_url(request, timeout=self.timeout) as response:
+                _check_status(response.status, response.headers.get("Retry-After"))
+                content_types = response.headers.get_all("Content-Type") or []
+                if len(content_types) != 1 or content_types[0].split(";", 1)[0].strip().lower() != "application/json":
+                    raise MarketDataError(
+                        "invalid_market_data", "ISS не вернул единственный Content-Type application/json"
+                    )
                 payload = response.read(_MAX_PAGE_BYTES + 1)
+                if len(payload) > _MAX_PAGE_BYTES:
+                    raise MarketDataError("invalid_market_data", "Ответ ISS превышает допустимый размер")
+                # Ограниченное read() при раннем EOF может не вызвать IncompleteRead.
+                if response.length:
+                    raise IssTemporaryError("Нет полного ответа от ISS")
         except HTTPError as error:
             error.close()
-            code = "market_data_unavailable" if error.code == 429 or error.code >= 500 else "invalid_market_data"
-            raise MarketDataError(code, f"ISS вернул HTTP {error.code}") from error
-        except (URLError, OSError, HTTPException) as error:
-            raise MarketDataError("market_data_unavailable", "Нет ответа от ISS") from error
-        if len(payload) > _MAX_PAGE_BYTES:
-            raise MarketDataError("invalid_market_data", "Ответ ISS превышает допустимый размер")
+            _check_status(error.code, error.headers.get("Retry-After") if error.headers is not None else None)
+            raise MarketDataError("invalid_market_data", "Некорректный HTTP-ответ ISS") from error
+        except URLError as error:
+            if isinstance(error.reason, SSLError):
+                raise MarketDataError("market_data_unavailable", "Сбой TLS при обращении к ISS") from error
+            raise IssTemporaryError("Нет ответа от ISS") from error
+        except SSLError as error:
+            raise MarketDataError("market_data_unavailable", "Сбой TLS при обращении к ISS") from error
+        except (OSError, IncompleteRead) as error:
+            raise IssTemporaryError("Нет полного ответа от ISS") from error
+        except HTTPException as error:
+            raise MarketDataError("invalid_market_data", "Некорректный HTTP-ответ ISS") from error
         return payload
