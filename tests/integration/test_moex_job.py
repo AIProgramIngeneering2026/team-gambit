@@ -23,7 +23,7 @@ from tradelab.domain.job_service import JobService
 from tradelab.domain.market_data import MarketDataError
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
-from tradelab.market_data import moex, retry
+from tradelab.market_data import moex, retry, service as service_module
 from tradelab.market_data.service import MarketDataService
 from tradelab.storage.migrate import migrate
 from tradelab.storage.sqlite_job_repository import SQLiteJobRepository
@@ -174,6 +174,25 @@ def test_p6_4_slow_body_obeys_total_budget(moex_job, monkeypatch):
         elapsed = monotonic() - started
 
     assert elapsed < 0.6
+    assert len(fake.requests) == 1
+    assert job.state is JobState.FAILED
+    assert job.error.code == "market_data_unavailable"
+    assert job.snapshot_id is None and job.result is None
+
+
+def test_p6_4_slow_headers_obey_total_budget(moex_job, monkeypatch):
+    run, rows, _ = moex_job
+    body = json.dumps({"candles": {"columns": _COLUMNS, "data": rows[:1]}}).encode()
+    monkeypatch.setenv("TRADELAB_MOEX_REQUEST_TIMEOUT", "1")
+    monkeypatch.setenv("TRADELAB_MOEX_TOTAL_TIMEOUT", "0.16")
+
+    with HttpFake([FakeResponse(body, header_delay=0.12)]) as fake:
+        monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", fake.url)
+        started = monotonic()
+        job = run(real_http=True)
+        elapsed = monotonic() - started
+
+    assert elapsed < 0.3
     assert len(fake.requests) == 1
     assert job.state is JobState.FAILED
     assert job.error.code == "market_data_unavailable"
@@ -456,17 +475,25 @@ def test_p6_1_snapshot_takes_nearest_closed_warmup_bars(contract_bars, contract_
     assert snapshot.bars == (old_history[-1], second, current)
 
 
-def test_p6_4_job_deadline_caps_total_budget(contract_snapshot):
+def test_p6_4_job_deadline_caps_total_budget(contract_snapshot, monkeypatch):
     remaining_at_call = []
+    current_time = datetime(2026, 12, 13, 12, tzinfo=UTC)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current_time if tz is None else current_time.astimezone(tz)
 
     class Provider:
         def load_candles(self, ticker, from_date, till_date, *, budget):
             remaining_at_call.append(budget.remaining())
             return ()
 
+    monkeypatch.setattr(service_module, "datetime", FixedDateTime)
+    monkeypatch.setattr(retry, "monotonic", lambda: 100.0)
     instrument: InstrumentMetadata = contract_snapshot.instrument
     service = MarketDataService(Provider(), {instrument.ticker: instrument}, total_timeout=30)
-    deadline_at = datetime.now(UTC) + timedelta(seconds=0.1)
+    deadline_at = current_time + timedelta(seconds=2)
 
     snapshot = service.load_snapshot(
         instrument.ticker,
@@ -477,7 +504,8 @@ def test_p6_4_job_deadline_caps_total_budget(contract_snapshot):
     )
 
     assert snapshot.bars == ()
-    assert 0 < remaining_at_call[0] <= 0.1
+    assert remaining_at_call == [pytest.approx(1.0)]
+    assert remaining_at_call[0] < (deadline_at - current_time).total_seconds()
 
 
 @pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
