@@ -14,6 +14,22 @@ jobs:
     name: check
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: tradelab
+          POSTGRES_PASSWORD: local_ci
+          POSTGRES_DB: tradelab
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tradelab -d tradelab"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TRADELAB_TEST_POSTGRES_DSN: postgresql://tradelab:local_ci@127.0.0.1:5432/tradelab
     steps:
       - name: Извлечь репозиторий
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

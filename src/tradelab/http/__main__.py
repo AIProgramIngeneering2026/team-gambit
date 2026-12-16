@@ -10,6 +10,8 @@ from tradelab.diagnostics import configure_logging
 from tradelab.domain.instrument_catalog import InMemoryInstrumentCatalog
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
+from tradelab.storage.database import add_database_argument
+from psycopg import Error as PostgreSQLError
 
 from .app import create_app
 from .jobs import JobGateway
@@ -22,8 +24,8 @@ def purge_expired_keys_hourly(gateway, stop):
     while True:
         try:
             gateway.purge_expired_keys()
-        except sqlite3.Error:
-            logger.exception("Ошибка очистки ключей; следующая попытка через час")
+        except (sqlite3.Error, PostgreSQLError):
+            logger.warning("Ошибка очистки ключей. Следующая попытка через час.")
         if stop.wait(KEY_CLEANUP_INTERVAL_SECONDS):
             return
 
@@ -37,7 +39,7 @@ class RequestHandler(WSGIRequestHandler):
 def main():
     configure_logging()
     parser = argparse.ArgumentParser(description="HTTP API TradeLab")
-    parser.add_argument("--database", required=True)
+    add_database_argument(parser)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     arguments = parser.parse_args()

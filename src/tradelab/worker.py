@@ -14,7 +14,7 @@ from tradelab.domain.strategies import register_builtin_strategies
 from tradelab.market_data.moex import MoexCandleProvider
 from tradelab.market_data.retry import DEFAULT_BUDGET_SECONDS
 from tradelab.market_data.service import MarketDataService
-from tradelab.storage.sqlite_job_repository import SQLiteJobRepository
+from tradelab.storage.database import add_database_argument, job_repository
 
 
 def _read_instruments(raw: str) -> dict[str, InstrumentMetadata]:
@@ -35,7 +35,7 @@ def _read_instruments(raw: str) -> dict[str, InstrumentMetadata]:
 def main(argv: list[str] | None = None) -> None:
     configure_logging()
     parser = argparse.ArgumentParser(description="Выполнить один бэктест через MOEX ISS")
-    parser.add_argument("--database", required=True)
+    add_database_argument(parser)
     parser.add_argument("--job-id", required=True)
     args = parser.parse_args(argv)
 
@@ -48,7 +48,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     instruments = _read_instruments(os.environ.get("TRADELAB_INSTRUMENTS", "{}"))
     runner = JobRunner(
-        lifecycle=JobLifecycle(SQLiteJobRepository(args.database)),
+        lifecycle=JobLifecycle(job_repository(args.database)),
         registry=registry,
         engine=BacktestEngine(Dispatcher(registry)),
         market_data=MarketDataService(

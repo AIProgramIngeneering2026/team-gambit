@@ -86,7 +86,7 @@ def server_environment(ticker):
 
 
 @contextmanager
-def running_server(database, port, ticker):
+def running_server(database, port, ticker, *, logs=None):
     process = subprocess.Popen(
         [
             sys.executable,
@@ -123,10 +123,28 @@ def running_server(database, port, ticker):
         if process.poll() is None:
             process.terminate()
         try:
-            process.communicate(timeout=5)
+            _, errors = process.communicate(timeout=5)
         except subprocess.TimeoutExpired:
             process.kill()
-            process.communicate(timeout=5)
+            _, errors = process.communicate(timeout=5)
+        if logs is not None:
+            logs.append(errors)
+
+
+def run_worker(database, job_id, instrument, base_url):
+    environment = server_environment(instrument["ticker"])
+    environment.update(
+        TRADELAB_DATABASE_URL=str(database),
+        TRADELAB_INSTRUMENTS=json.dumps({instrument["ticker"]: {
+            "currency": instrument["currency"], "lot_size": instrument["lot_size"],
+        }}),
+        TRADELAB_MOEX_BASE_URL=base_url,
+        TRADELAB_MOEX_MAX_ATTEMPTS="2",
+    )
+    return subprocess.run(
+        [sys.executable, "-m", "tradelab.worker", "--job-id", job_id],
+        env=environment, capture_output=True, encoding="utf-8", check=True, timeout=15,
+    )
 
 
 def free_port():
