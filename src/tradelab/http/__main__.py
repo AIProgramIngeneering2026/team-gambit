@@ -31,8 +31,8 @@ def purge_expired_keys_hourly(gateway, stop):
 
 
 class RequestHandler(WSGIRequestHandler):
-    def log_request(self, code="-", size="-"):
-        # Журнал HTTP формирует middleware без сырого URL и заголовков.
+    def log_message(self, format, *args):
+        # Middleware пишет события без необработанной строки HTTP-запроса.
         pass
 
 
