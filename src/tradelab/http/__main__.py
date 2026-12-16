@@ -4,8 +4,9 @@ import logging
 import os
 import sqlite3
 from threading import Event, Thread
-from wsgiref.simple_server import make_server
+from wsgiref.simple_server import WSGIRequestHandler, make_server
 
+from tradelab.diagnostics import configure_logging
 from tradelab.domain.instrument_catalog import InMemoryInstrumentCatalog
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
@@ -27,7 +28,14 @@ def purge_expired_keys_hourly(gateway, stop):
             return
 
 
+class RequestHandler(WSGIRequestHandler):
+    def log_request(self, code="-", size="-"):
+        # Журнал HTTP формирует middleware без сырого URL и заголовков.
+        pass
+
+
 def main():
+    configure_logging()
     parser = argparse.ArgumentParser(description="HTTP API TradeLab")
     parser.add_argument("--database", required=True)
     parser.add_argument("--host", default="127.0.0.1")
@@ -46,7 +54,9 @@ def main():
     cleaner = Thread(target=purge_expired_keys_hourly, args=(gateway, stop), daemon=True)
     cleaner.start()
     try:
-        with make_server(arguments.host, arguments.port, create_app(gateway, keys)) as server:
+        with make_server(
+            arguments.host, arguments.port, create_app(gateway, keys), handler_class=RequestHandler
+        ) as server:
             server.serve_forever()
     finally:
         stop.set()

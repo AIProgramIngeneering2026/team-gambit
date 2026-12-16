@@ -80,3 +80,33 @@ def test_response_close_failure_uses_the_same_error_format(send_request):
     assert response["status"] == 500
     assert json.loads(response["body"])["error"]["code"] == "internal_error"
     assert b"SELECT" not in response["body"]
+
+
+def test_http_error_log_does_not_expose_exception_or_request_data(send_request, caplog):
+    secret = "artificial-secret-in-request-and-exception"
+
+    def app(environ, start):
+        raise RuntimeError(secret)
+
+    response = send_request(
+        ErrorMiddleware(app),
+        path=f"/{secret}",
+        body=secret.encode(),
+        headers={"HTTP_X_API_KEY": secret, "HTTP_X_CORRELATION_ID": secret},
+    )
+    event = json.loads(caplog.records[-1].getMessage())
+    assert response["status"] == 500
+    assert event["error_code"] == "internal_error" and event["level"] == "ERROR"
+    assert event["correlation_id"] == response["headers"]["X-Correlation-ID"]
+    assert secret not in caplog.text
+
+
+def test_http_outcome_uses_the_returned_status(send_request, caplog):
+    def app(environ, start):
+        return json_response(start, 503, {"ready": False})
+
+    response = send_request(ErrorMiddleware(app))
+
+    assert response["status"] == 503
+    event = json.loads(caplog.records[-1].getMessage())
+    assert (event["status"], event["outcome"], event["level"]) == (503, "failed", "ERROR")

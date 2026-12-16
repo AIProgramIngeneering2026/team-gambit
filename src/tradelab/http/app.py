@@ -42,12 +42,14 @@ class JobApplication:
             raise APIError("unauthorized", "Неверный или отсутствующий ключ клиента")
         method, path = environ["REQUEST_METHOD"], environ["PATH_INFO"]
         if path == "/jobs":
+            environ["tradelab.operation"] = "job.create"
             if method != "POST":
                 raise APIError("method_not_allowed", "Метод не поддерживается", headers=[("Allow", "POST")])
             return self._create(environ, start_response, client)
         match = re.fullmatch(r"/jobs/([^/]+)(/result)?", path)
         if match is None:
             raise APIError("not_found", "Путь не найден")
+        environ["tradelab.operation"] = "job.read" if match[2] is None else "job.result"
         if method != "GET":
             raise APIError("method_not_allowed", "Метод не поддерживается", headers=[("Allow", "GET")])
         job_id = match[1]
@@ -56,6 +58,7 @@ class JobApplication:
         except ValueError:
             raise APIError("job_not_found", "Задание не найдено") from None
         job = self.gateway.get_owned(client, job_id)
+        environ["tradelab.job_id"] = job.id
         if match[2] is None:
             return json_response(start_response, 200, job_document(job))
         if job.state in (JobState.CREATED, JobState.QUEUED, JobState.RUNNING):
@@ -105,7 +108,8 @@ class JobApplication:
                     "reason": "invalid_format",
                 },
             )
-        job, replayed = self.gateway.create(client, key, body)
+        job, replayed = self.gateway.create(client, key, body, correlation_id=environ["tradelab.correlation_id"])
+        environ["tradelab.job_id"] = job.id
         headers = [("Idempotent-Replayed", "true")] if replayed else [("Location", f"/jobs/{job.id}")]
         return json_response(start_response, 200 if replayed else 202, job_document(job), headers)
 

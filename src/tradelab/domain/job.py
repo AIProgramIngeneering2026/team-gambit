@@ -103,6 +103,7 @@ class Job:
     result: BacktestResult | None = None
     error: JobFailure | None = None
     config: BacktestJobConfig | None = None
+    creation_correlation_id: str | None = None
 
     def __post_init__(self) -> None:
         history = tuple(self.history)
