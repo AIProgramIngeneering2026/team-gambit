@@ -32,15 +32,22 @@ def import_sqlite(source: Path, destination: str) -> int:
             # Снимок SQLite и одна транзакция PostgreSQL сохраняют согласованность всех таблиц.
             target.execute("LOCK TABLE jobs, job_access, job_creation_keys, job_keys IN SHARE ROW EXCLUSIVE MODE")
             for table, columns, key_columns in _TABLES:
-                if table in tables:
-                    rows = sqlite.execute(f"SELECT {', '.join(columns)} FROM {table}")
-                elif table == "job_creation_keys" and "job_keys" in tables:
-                    # SQLite до миграции 004 хранила ключ создания только в job_keys.
-                    rows = sqlite.execute("SELECT job_id, idempotency_key FROM job_keys")
-                else:
+                names = ", ".join(columns)
+                source_query = f"SELECT {names} FROM {table}"
+                if table == "job_creation_keys" and "job_keys" in tables:
+                    # До миграции 005 часть ключей создания хранится только в job_keys.
+                    legacy = "SELECT k.job_id, k.idempotency_key FROM job_keys AS k"
+                    if table in tables:
+                        source_query += (
+                            f" UNION ALL {legacy} WHERE NOT EXISTS ("
+                            "SELECT 1 FROM job_creation_keys AS c WHERE c.job_id = k.job_id)"
+                        )
+                    else:
+                        source_query = legacy
+                elif table not in tables:
                     continue
 
-                names = ", ".join(columns)
+                rows = sqlite.execute(source_query)
                 placeholders = ", ".join("%s" for _ in columns)
                 keys = ", ".join(key_columns)
                 match = " AND ".join(f"{key} = %s" for key in key_columns)

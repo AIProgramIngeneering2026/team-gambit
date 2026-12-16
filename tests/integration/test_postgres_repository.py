@@ -156,7 +156,8 @@ def test_conflicting_import_rolls_back_other_jobs(tmp_path, postgres_url):
         assert connection.execute("SELECT client_id FROM job_access").fetchone() == ("destination-client",)
 
 
-def test_import_makes_creation_key_available_from_older_sqlite(tmp_path, postgres_url):
+@pytest.mark.parametrize("schema_version", [3, 4])
+def test_import_makes_creation_key_available_from_older_sqlite(tmp_path, postgres_url, schema_version):
     source = tmp_path / "legacy.sqlite3"
     migrate(source)
     now = datetime.now(UTC)
@@ -165,7 +166,8 @@ def test_import_makes_creation_key_available_from_older_sqlite(tmp_path, postgre
     sqlite.add(queued)
     with sqlite.connection() as connection:
         connection.execute("INSERT INTO job_keys VALUES (?, ?, ?, ?, ?)", (queued.id, "client", "legacy", "tag", 1))
-        connection.execute("DROP TABLE job_creation_keys")
+        if schema_version == 3:
+            connection.execute("DROP TABLE job_creation_keys")
 
     assert import_sqlite(source, postgres_url) == 1
     with PostgreSQLJobRepository(postgres_url).connection() as connection:
