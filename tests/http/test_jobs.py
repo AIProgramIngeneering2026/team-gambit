@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from threading import Barrier
@@ -19,6 +20,7 @@ from tradelab.domain.instrument_catalog import InMemoryInstrumentCatalog
 from tradelab.domain.job_lifecycle import JobLifecycle
 from tradelab.domain.job import JobFailure
 from tradelab.domain.job_runner import JobRunner
+from tradelab.domain.market_data import MarketDataError
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
 from tradelab.http.app import create_app
@@ -426,3 +428,60 @@ def test_cleanup_retries_after_transient_sqlite_error(caplog):
     assert gateway.purge_expired_keys.call_count == 2
     assert stop.wait.call_args_list == [call(KEY_CLEANUP_INTERVAL_SECONDS)] * 2
     assert "database is locked" in caplog.text
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed"])
+def test_job_events_link_create_replay_worker_and_state_without_secrets(setup, send_request, caplog, outcome):
+    caplog.set_level(logging.INFO, logger="tradelab.events")
+    gateway, snapshot, body = setup
+    secret = "artificial-secret-for-p7"
+    app = create_app(gateway, {secret: "test-client"})
+    headers = {"HTTP_X_API_KEY": secret, "HTTP_IDEMPOTENCY_KEY": secret}
+    created = send_request(app, method="POST", body=json.dumps(body).encode(), headers=headers)
+    replayed = send_request(app, method="POST", body=json.dumps(body).encode(), headers=headers)
+    assert (created["status"], replayed["status"]) == (202, 200)
+    job_id = json.loads(created["body"])["id"]
+
+    class MarketData:
+        def load_snapshot(self, *args, **kwargs):
+            raise MarketDataError("market_data_unavailable", secret)
+
+    reopened = JobGateway(gateway.database, gateway.registry, gateway.instruments)
+    now = datetime.now(UTC)
+    runner = JobRunner(
+        lifecycle=JobLifecycle(reopened),
+        registry=reopened.registry,
+        engine=BacktestEngine(Dispatcher(reopened.registry)),
+        clock=lambda: now,
+        market_data=MarketData(),
+    )
+    job = runner.run(
+        job_id,
+        snapshot if outcome == "completed" else None,
+        "worker",
+        now,
+        lease_expires_at=now + timedelta(seconds=30),
+        deadline_at=now + timedelta(minutes=5),
+    )
+    state = send_request(app, created["headers"]["Location"], headers=headers)
+    assert state["status"] == 200 and json.loads(state["body"])["state"] == outcome
+    assert job.state.value == outcome
+
+    create_id, replay_id, state_id = (response["headers"]["X-Correlation-ID"] for response in (created, replayed, state))
+    assert len({create_id, replay_id, state_id}) == 3
+    assert job.creation_correlation_id == create_id
+    events = [json.loads(record.getMessage()) for record in caplog.records if record.name == "tradelab.events"]
+    assert [event["event"] for event in events] == [
+        "http.request", "http.request", "job.started", "job.finished", "http.request",
+    ]
+    assert [event["operation"] for event in events] == [
+        "job.create", "job.create", "backtest", "backtest", "job.read",
+    ]
+    assert {event["job_id"] for event in events} == {job_id}
+    assert [event["correlation_id"] for event in events] == [create_id, replay_id, create_id, create_id, state_id]
+    assert all(datetime.fromisoformat(event["time"]).tzinfo is not None for event in events)
+    finished = events[3]
+    assert finished["outcome"] == outcome
+    assert finished["level"] == ("WARNING" if outcome == "failed" else "INFO")
+    assert finished.get("error_code") == ("market_data_unavailable" if outcome == "failed" else None)
+    assert secret not in caplog.text
