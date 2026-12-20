@@ -49,6 +49,18 @@ def postgres_url():
             connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(identifier))
 
 
+def test_p7_3_readiness_requires_writable_postgres(postgres_url):
+    parts = urlsplit(postgres_url)
+    options = dict(parse_qsl(parts.query))
+    options["options"] += " -c default_transaction_read_only=on"
+    read_only = urlunsplit(parts._replace(query=urlencode(options, quote_via=quote)))
+    for url, expected in [(postgres_url, 200), (read_only, 503)]:
+        port = free_port()
+        with running_server(url, port, "EXMPL"):
+            assert api_request(port, "/health", api_key=None)["status"] == expected
+            assert api_request(port, "/health/live", api_key=None)["status"] == 200
+
+
 def test_sqlite_job_transfers_and_runs_in_postgres(tmp_path, postgres_url, contract_cases):
     sqlite_path = tmp_path / "jobs.sqlite3"
     migrate(sqlite_path)

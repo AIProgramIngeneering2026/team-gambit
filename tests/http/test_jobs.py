@@ -9,6 +9,7 @@ from threading import Thread
 from urllib.request import Request, urlopen
 from wsgiref.simple_server import make_server
 
+import psycopg
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
 import yaml
@@ -65,6 +66,49 @@ def assert_schema(response, schema):
         {"$ref": f"#/components/schemas/{schema}", "components": contract["components"]}, format_checker=FormatChecker()
     )
     validator.validate(json.loads(response["body"]))
+
+
+def test_p7_3_health_follows_schema_availability_without_restart(tmp_path, send_request):
+    database = tmp_path / "jobs.sqlite3"
+    app = create_app(JobGateway(database, Registry(), InMemoryInstrumentCatalog(set())), KEYS)
+    unavailable = send_request(app, "/health")
+    assert unavailable["status"] == 503
+    assert_schema(unavailable, "Health")
+    assert json.loads(unavailable["body"]) == {"status": "unavailable", "checks": {"database": "unavailable"}}
+
+    migrate(database)
+    ready = send_request(app, "/health")
+    assert ready["status"] == 200
+    assert_schema(ready, "Health")
+    assert json.loads(ready["body"]) == {"status": "ok", "checks": {"database": "ok"}}
+    assert ready["headers"]["X-Correlation-ID"] != unavailable["headers"]["X-Correlation-ID"]
+
+
+def test_p7_3_liveness_skips_postgres_and_readiness_hides_connection_error(send_request, monkeypatch, caplog):
+    connect = Mock(side_effect=psycopg.OperationalError("private connection details"))
+    monkeypatch.setattr("tradelab.storage.postgres_job_repository.connect", connect)
+    gateway = JobGateway("postgresql://db/tradelab", Registry(), InMemoryInstrumentCatalog(set()))
+    app = create_app(gateway, KEYS)
+    live = send_request(app, "/health/live")
+    connect.assert_not_called()
+    assert live["status"] == 200
+    assert_schema(live, "Liveness")
+    assert json.loads(live["body"]) == {"status": "ok"}
+    ready = send_request(app, "/health")
+    assert connect.call_count == 1
+    assert ready["status"] == 503
+    assert json.loads(ready["body"]) == {"status": "unavailable", "checks": {"database": "unavailable"}}
+    assert "private connection details" not in caplog.text
+    assert send_request(app, "/jobs")["status"] == 401
+
+
+@pytest.mark.parametrize("path", ["/health", "/health/live"])
+def test_p7_3_probes_only_accept_get(setup, send_request, path):
+    gateway, _, _ = setup
+    response = send_request(create_app(gateway, KEYS), path, method="POST")
+    assert response["status"] == 405
+    assert response["headers"]["Allow"] == "GET"
+    assert json.loads(response["body"])["error"]["code"] == "method_not_allowed"
 
 
 def test_http_create_worker_result_and_restart_follow_openapi(setup, send_request):

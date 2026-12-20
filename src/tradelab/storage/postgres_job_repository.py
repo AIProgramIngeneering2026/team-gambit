@@ -16,6 +16,11 @@ class PostgreSQLJobRepository(SQLJobRepository):
         return connect(self.database, connect_timeout=3)
 
     @staticmethod
+    def can_write(connection):
+        connection.execute("SET LOCAL statement_timeout = '1s'")
+        return connection.execute("SHOW transaction_read_only").fetchone()[0] == "off"
+
+    @staticmethod
     def execute(connection, query, parameters=()):
         return connection.execute(query.replace("?", "%s"), parameters)
 

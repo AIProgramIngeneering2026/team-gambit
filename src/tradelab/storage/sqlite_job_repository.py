@@ -24,6 +24,11 @@ class SQLiteJobRepository(SQLJobRepository):
             connection.close()
 
     @staticmethod
+    def can_write(connection):
+        connection.execute("PRAGMA busy_timeout = 1000")
+        return connection.execute("PRAGMA query_only").fetchone()[0] == 0
+
+    @staticmethod
     def begin_write(connection):
         connection.execute("BEGIN IMMEDIATE")
 

@@ -37,10 +37,23 @@ class JobApplication:
             raise ValueError("Нужны ключи API и идентификаторы клиентов")
 
     def __call__(self, environ, start_response):
+        method, path = environ["REQUEST_METHOD"], environ["PATH_INFO"]
+        if path in ("/health/live", "/health"):
+            live = path == "/health/live"
+            environ["tradelab.operation"] = "health.liveness" if live else "health.readiness"
+            if method != "GET":
+                raise APIError("method_not_allowed", "Метод не поддерживается", headers=[("Allow", "GET")])
+            headers = [("Cache-Control", "no-store")]
+            if live:
+                return json_response(start_response, 200, {"status": "ok"}, headers)
+            ready = self.gateway.is_ready()
+            status = "ok" if ready else "unavailable"
+            body = {"status": status, "checks": {"database": status}}
+            return json_response(start_response, 200 if ready else 503, body, headers)
+
         client = self.api_keys.get(environ.get("HTTP_X_API_KEY", ""))
         if client is None:
             raise APIError("unauthorized", "Неверный или отсутствующий ключ клиента")
-        method, path = environ["REQUEST_METHOD"], environ["PATH_INFO"]
         if path == "/jobs":
             environ["tradelab.operation"] = "job.create"
             if method != "POST":

@@ -23,6 +23,9 @@ class JobGateway:
         self.instruments = instruments
         self.snapshots = snapshots if snapshots is not None else {}
 
+    def is_ready(self) -> bool:
+        return self._storage.is_ready()
+
     def add(self, job):
         return self._storage.add(job)
 
