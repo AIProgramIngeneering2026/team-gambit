@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema.exceptions import ValidationError
 import yaml
 
 from tradelab.domain.backtest import BacktestEngine
@@ -58,6 +59,25 @@ def assert_document(response, schema):
         format_checker=FormatChecker(),
     )
     validator.validate(response["body"])
+
+
+@pytest.mark.parametrize(
+    ("example", "field"),
+    [
+        ("JobQueued", "created_at"),
+        ("JobRunning", "started_at"),
+        ("JobFailedWorkerLost", "finished_at"),
+    ],
+)
+def test_job_schema_rejects_malformed_timestamps(example, field):
+    contract = yaml.safe_load((ROOT / "docs/api/openapi.yaml").read_text(encoding="utf-8"))
+    job = contract["components"]["examples"][example]["value"]
+    assert_document({"body": job}, "Job")
+
+    with pytest.raises(ValidationError) as error:
+        assert_document({"body": {**job, field: "not-a-timestamp"}}, "Job")
+    assert error.value.validator == "format"
+    assert list(error.value.path) == [field]
 
 
 def assert_error(response, status, code):
