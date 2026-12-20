@@ -427,7 +427,8 @@ def test_cleanup_retries_after_transient_sqlite_error(caplog):
 
     assert gateway.purge_expired_keys.call_count == 2
     assert stop.wait.call_args_list == [call(KEY_CLEANUP_INTERVAL_SECONDS)] * 2
-    assert "database is locked" in caplog.text
+    assert "Ошибка очистки ключей" in caplog.text
+    assert "database is locked" not in caplog.text
 
 
 @pytest.mark.parametrize("outcome", ["completed", "failed"])

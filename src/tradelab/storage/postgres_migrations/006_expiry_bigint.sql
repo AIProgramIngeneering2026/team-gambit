@@ -1,0 +1,1 @@
+ALTER TABLE job_keys ALTER COLUMN expires_at TYPE BIGINT;
