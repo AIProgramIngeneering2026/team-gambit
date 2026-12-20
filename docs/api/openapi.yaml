@@ -19,7 +19,8 @@ info:
 
     ## Доступ
 
-    Каждый запрос, кроме `GET /health`, передаёт ключ клиента в заголовке `X-API-Key`. Ключи выдаются через
+    Проверки `GET /health/live` и `GET /health` открыты. Остальные запросы передают ключ клиента
+    в заголовке `X-API-Key`. Ключи выдаются через
     конфигурацию сервера (переменные окружения), в репозитории их нет. Нет ключа или ключ неверный — `401 unauthorized`.
 
     Задания, сравнения и ключи идемпотентности принадлежат клиенту, который их создал. Чужое и несуществующее
@@ -771,16 +772,44 @@ paths:
                 unavailable:
                   $ref: '#/components/examples/ErrorMarketDataUnavailable'
 
+  /health/live:
+    get:
+      tags: [Service]
+      operationId: getLiveness
+      summary: Проверка живости HTTP API (liveness)
+      description: Отвечает без обращения к БД, worker или поставщику данных.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
+      responses:
+        '200':
+          description: HTTP API обрабатывает запросы
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Liveness'
+              example: {status: ok}
+
   /health:
     get:
       tags: [Service]
       operationId: getHealth
-      summary: Проверка живости
-      description: Проверяет доступность БД. Не требует ключа и не раскрывает данных клиентов. Доступность поставщика данных не проверяется — его сбой не делает сервис неработающим.
+      summary: Проверка готовности к приёму заданий (readiness)
+      description: |
+        Каждый запрос открывает новое соединение с БД и проверяет доступность таблиц приёма Job.
+        PostgreSQL в режиме только для чтения даёт 503. Проверка не создаёт заданий и не вызывает MOEX.
       security: []
+      parameters:
+        - $ref: '#/components/parameters/CorrelationId'
       responses:
         '200':
           description: Сервис и БД доступны
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
           content:
             application/json:
               schema:
@@ -789,7 +818,10 @@ paths:
                 status: ok
                 checks: {database: ok}
         '503':
-          description: БД недоступна
+          description: БД недоступна или не готова к приёму заданий
+          headers:
+            X-Correlation-ID:
+              $ref: '#/components/headers/X-Correlation-ID'
           content:
             application/json:
               schema:
@@ -1492,6 +1524,15 @@ components:
       example:
         items:
           - {ticker: EXMPL, name: ПАО «Пример», board: TQBR, currency: RUB, lot_size: 10}
+
+    Liveness:
+      type: object
+      required: [status]
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          const: ok
 
     Health:
       type: object
