@@ -31,6 +31,72 @@ TradeLab проверяет торговую стратегию на истор�
 
 Подробное описание проекта — в [docs/concept.md](docs/concept.md), сценарии и критерии приёмки — в [docs/requirements.md](docs/requirements.md), архитектура и жизненный цикл задания — в [docs/architecture.md](docs/architecture.md), архитектурные решения — в [docs/adr](docs/adr).
 
+## Локальный запуск с PostgreSQL
+
+Из корня чистого клона запустите API и PostgreSQL одной командой. Нужны Docker с Compose v2
+с поддержкой `up --wait`, POSIX shell и OpenSSL. Личные токены, локальные Python и PostgreSQL не нужны.
+
+```bash
+./scripts/start.sh
+```
+
+При первом запуске [скрипт](scripts/start.sh) создаёт локальный `.env` по [примеру](.env.example)
+и генерирует пароль БД и ключ клиента `local`. Существующий файл сохраняется. Храните его вместе
+с локальным стендом — PostgreSQL использует пароль, заданный при инициализации тома.
+[Compose](compose.yaml) ждёт готовности БД, запускает миграции, затем HTTP API и ждёт успешного
+ответа readiness. Порт БД наружу не публикуется. API слушает `127.0.0.1:8000` на хосте.
+Другой порт можно задать переменной `TRADELAB_PORT` в `.env`.
+
+### Проверки состояния
+
+```bash
+curl -i http://127.0.0.1:8000/health/live
+curl -i http://127.0.0.1:8000/health
+```
+
+| Запрос без ключа | Что проверяет | Ответ |
+|---|---|---|
+| `GET /health/live` (liveness) | API принимает HTTP-запросы без обращения к БД | `200` и `{"status":"ok"}` |
+| `GET /health` (readiness) | Новое соединение с БД, режим транзакции PostgreSQL и доступ к таблицам приёма Job | `200` и `{"status":"ok","checks":{"database":"ok"}}` или `503` и `{"status":"unavailable","checks":{"database":"unavailable"}}` |
+
+Readiness возвращает `503` и для PostgreSQL в режиме только для чтения. Проверка не записывает
+данных. Обе проверки выполняются без worker и MOEX. Остальные маршруты требуют `X-API-Key`
+со значением `TRADELAB_LOCAL_API_KEY` из `.env`.
+
+### Тесты и остановка
+
+```bash
+# Все тесты, в том числе перенос из SQLite и работа с временными схемами PostgreSQL
+docker compose run --build --rm tests
+
+# Только на локальном стенде. На время проверки останавливает и снова запускает БД
+./scripts/check-health.sh
+
+# Остановить API и БД, сохранив данные в томе postgres-data
+docker compose stop
+```
+
+[Проверка восстановления](scripts/check-health.sh) сравнивает ID и время запуска контейнера API
+до и после сбоя. Для ручной проверки выполните оба запроса выше, повторите после
+`docker compose stop db` и ещё раз после `docker compose start db`, дождавшись готовности БД.
+
+Проверка из чистого клона `0092696` с PostgreSQL 17.7 прошла без личных токенов.
+Команда `./scripts/check-health.sh` дала следующие ответы.
+
+| Этап | `/health/live` | `/health` |
+|---|---|---|
+| После `./scripts/start.sh` | 200 ok | 200 ok |
+| После `docker compose stop db` | 200 ok | 503 unavailable |
+| После `docker compose start db` | 200 ok | 200 ok |
+
+У контейнера API до и после проверки совпали ID `cc558372701f` и время запуска
+`2026-12-20T17:04:11.888080427Z`. Счётчик перезапусков остался равен нулю.
+
+Worker по-прежнему запускается для отдельной Job командой
+`docker compose exec api python -m tradelab.worker --job-id "$JOB_ID"`.
+Для реальных инструментов настройте `TRADELAB_TICKERS` и `TRADELAB_INSTRUMENTS` в `.env`
+и повторите запуск. В примере указан учебный тикер `EXMPL`.
+
 ## Проверка доменного ядра
 
 ```bash
