@@ -1,10 +1,14 @@
 import json
+import socket
+from threading import Thread
 from uuid import UUID
+from wsgiref.simple_server import make_server
 
 import pytest
 
 from tradelab.domain.job import InvalidTransition, JobState
 from tradelab.domain.strategy_tool import ToolError
+from tradelab.http.__main__ import RequestHandler
 from tradelab.http.errors import APIError, ErrorMiddleware, json_response
 
 
@@ -80,3 +84,52 @@ def test_response_close_failure_uses_the_same_error_format(send_request):
     assert response["status"] == 500
     assert json.loads(response["body"])["error"]["code"] == "internal_error"
     assert b"SELECT" not in response["body"]
+
+
+def test_http_error_log_does_not_expose_exception_or_request_data(send_request, caplog):
+    secret = "artificial-secret-in-request-and-exception"
+
+    def app(environ, start):
+        raise RuntimeError(secret)
+
+    response = send_request(
+        ErrorMiddleware(app),
+        path=f"/{secret}",
+        body=secret.encode(),
+        headers={"HTTP_X_API_KEY": secret, "HTTP_X_CORRELATION_ID": secret},
+    )
+    event = json.loads(caplog.records[-1].getMessage())
+    assert response["status"] == 500
+    assert event["error_code"] == "internal_error" and event["level"] == "ERROR"
+    assert event["correlation_id"] == response["headers"]["X-Correlation-ID"]
+    assert secret not in caplog.text
+
+
+def test_http_outcome_uses_the_returned_status(send_request, caplog):
+    def app(environ, start):
+        return json_response(start, 503, {"ready": False})
+
+    response = send_request(ErrorMiddleware(app))
+
+    assert response["status"] == 503
+    event = json.loads(caplog.records[-1].getMessage())
+    assert (event["status"], event["outcome"], event["level"]) == (503, "failed", "ERROR")
+
+
+def test_http_parser_does_not_log_raw_request_target(capsys):
+    def app(environ, start):
+        pytest.fail("The malformed request must never reach the application")
+
+    secret = "artificial-secret-in-query"
+    with make_server("127.0.0.1", 0, app, handler_class=RequestHandler) as server:
+        handler = Thread(target=server.handle_request)
+        handler.start()
+        try:
+            with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as client:
+                client.sendall(f"GET /jobs?value={secret} extra HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+                assert b"400" in client.recv(4096).split(b"\r\n", 1)[0]
+        finally:
+            handler.join(timeout=5)
+        assert not handler.is_alive()
+
+    assert secret not in capsys.readouterr().err

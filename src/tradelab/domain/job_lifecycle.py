@@ -1,9 +1,31 @@
 from collections.abc import Callable
 from datetime import datetime
+import logging
+
+from tradelab.diagnostics import log_event
 
 from .backtest_types import BacktestResult
 from .job import InvalidTransition, Job, JobFailure, JobState
 from .job_repository import JobRepository
+
+
+def _log_transition(job: Job) -> None:
+    if job.state is JobState.RUNNING:
+        event = "job.started"
+    elif job.state in (JobState.COMPLETED, JobState.FAILED, JobState.CANCELED):
+        event = "job.finished"
+    else:
+        return
+    log_event(
+        event,
+        "backtest",
+        at=job.history[-1].at,
+        job_id=job.id,
+        correlation_id=job.creation_correlation_id,
+        outcome=job.state.value,
+        error_code=job.error.code if job.error else None,
+        level=logging.WARNING if job.error else logging.INFO,
+    )
 
 
 class JobLifecycle:
@@ -27,6 +49,7 @@ class JobLifecycle:
                 job_id, job.state, change, worker_id=worker_id
             )
             if updated is not None:
+                _log_transition(updated)
                 return updated
             # При гонке, например между отменой и захватом, проверяем новое состояние.
 
@@ -110,9 +133,12 @@ class JobLifecycle:
         job = self.repository.get(job_id)
         if job.state is not JobState.RUNNING:
             return None
-        return self.repository.compare_and_set(
+        updated = self.repository.compare_and_set(
             job_id,
             JobState.RUNNING,
             lambda current: current.recover_expired(now),
             worker_id=job.worker_id,
         )
+        if updated is not None:
+            _log_transition(updated)
+        return updated

@@ -4,6 +4,7 @@ import os
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+from tradelab.diagnostics import configure_logging
 from tradelab.domain.backtest import BacktestEngine, InstrumentMetadata
 from tradelab.domain.dispatcher import Dispatcher
 from tradelab.domain.job_lifecycle import JobLifecycle
@@ -32,6 +33,7 @@ def _read_instruments(raw: str) -> dict[str, InstrumentMetadata]:
 
 
 def main(argv: list[str] | None = None) -> None:
+    configure_logging()
     parser = argparse.ArgumentParser(description="Выполнить один бэктест через MOEX ISS")
     parser.add_argument("--database", required=True)
     parser.add_argument("--job-id", required=True)

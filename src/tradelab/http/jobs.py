@@ -22,7 +22,7 @@ class JobGateway(SQLiteJobRepository):
         self.instruments = instruments
         self.snapshots = snapshots if snapshots is not None else {}
 
-    def create(self, client_id, key, body):
+    def create(self, client_id, key, body, *, correlation_id=None):
         canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
         fingerprint = sha256(("POST /jobs\n" + canonical).encode("utf-8", errors="surrogatepass")).hexdigest()
         with self._connection() as connection:
@@ -54,7 +54,7 @@ class JobGateway(SQLiteJobRepository):
                 instruments=self.instruments,
                 clock=lambda: datetime.fromtimestamp(now, UTC),
             )
-            job = service.create_backtest(**arguments)
+            job = replace(service.create_backtest(**arguments), creation_correlation_id=correlation_id)
             if "snapshot_id" in body:
                 snapshot = self.snapshots.get(body["snapshot_id"])
                 if snapshot is None:

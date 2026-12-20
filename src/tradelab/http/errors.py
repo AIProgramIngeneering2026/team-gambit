@@ -3,10 +3,9 @@ import logging
 from http import HTTPStatus
 from uuid import UUID, uuid4
 
+from tradelab.diagnostics import log_event
 from tradelab.domain.job import InvalidTransition
 from tradelab.domain.strategy_tool import ToolError
-
-logger = logging.getLogger(__name__)
 
 _STATUS = {
     "malformed_request": 400, "missing_idempotency_key": 400, "invalid_idempotency_key": 400,
@@ -50,10 +49,22 @@ class ErrorMiddleware:
         environ["tradelab.correlation_id"] = correlation
         pending = {}
 
+        def record_response(status, error_code=None):
+            level = logging.ERROR if status >= 500 else logging.WARNING if status >= 400 else logging.INFO
+            log_event(
+                "http.request",
+                environ.get("tradelab.operation", "http.request"),
+                correlation_id=correlation,
+                job_id=environ.get("tradelab.job_id"),
+                status=status,
+                outcome="failed" if status >= 400 else "success",
+                error_code=error_code,
+                level=level,
+            )
+
         def capture(status, headers, exc_info=None):
             pending.update(status=status, headers=headers)
 
-        response = None
         try:
             # Материализация также перехватывает исключение при итерации ответа.
             response = self.application(environ, capture)
@@ -75,12 +86,13 @@ class ErrorMiddleware:
                     "job_id": error.details["job_id"], "current_state": error.details["from_state"],
                 })
             if not isinstance(error, APIError):
-                logger.exception("Ошибка HTTP-запроса correlation_id=%s", correlation)
                 error = APIError("internal_error", "Внутренняя ошибка сервера")
+            record_response(error.status, error.code)
             return json_response(start_response, error.status, {"error": {
                 "code": error.code, "message": error.message,
                 "details": error.details, "correlation_id": correlation,
             }}, [*error.headers, ("X-Correlation-ID", correlation)])
         headers = [(name, value) for name, value in pending["headers"] if name.lower() != "x-correlation-id"]
         start_response(pending["status"], [*headers, ("X-Correlation-ID", correlation)])
+        record_response(int(pending["status"].split()[0]))
         return chunks
