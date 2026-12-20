@@ -3,8 +3,9 @@ import json
 import logging
 import os
 import sqlite3
+from socketserver import ThreadingMixIn
 from threading import Event, Thread
-from wsgiref.simple_server import WSGIRequestHandler, make_server
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 from tradelab.diagnostics import configure_logging
 from tradelab.domain.instrument_catalog import InMemoryInstrumentCatalog
@@ -28,6 +29,12 @@ def purge_expired_keys_hourly(gateway, stop):
             logger.warning("Ошибка очистки ключей. Следующая попытка через час.")
         if stop.wait(KEY_CLEANUP_INTERVAL_SECONDS):
             return
+
+
+class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
+    """Запросы к БД не занимают поток, принимающий проверки живости."""
+
+    daemon_threads = True
 
 
 class RequestHandler(WSGIRequestHandler):
@@ -57,7 +64,8 @@ def main():
     cleaner.start()
     try:
         with make_server(
-            arguments.host, arguments.port, create_app(gateway, keys), handler_class=RequestHandler
+            arguments.host, arguments.port, create_app(gateway, keys),
+            server_class=ThreadingWSGIServer, handler_class=RequestHandler,
         ) as server:
             server.serve_forever()
     finally:

@@ -59,8 +59,10 @@ curl -i http://127.0.0.1:8000/health
 | `GET /health/live` (liveness) | API принимает HTTP-запросы без обращения к БД | `200` и `{"status":"ok"}` |
 | `GET /health` (readiness) | Новое соединение с БД, режим транзакции PostgreSQL и доступ к таблицам приёма Job | `200` и `{"status":"ok","checks":{"database":"ok"}}` или `503` и `{"status":"unavailable","checks":{"database":"unavailable"}}` |
 
-Readiness возвращает `503` и для PostgreSQL в режиме только для чтения. Проверка не записывает
-данных. Обе проверки выполняются без worker и MOEX. Остальные маршруты требуют `X-API-Key`
+API обрабатывает запросы в отдельных потоках. Пока `/health` ждёт снятия блокировки таблицы
+`jobs`, `/health/live` продолжает отвечать. Это проверяет [сквозной тест с PostgreSQL](tests/integration/test_postgres_repository.py).
+Readiness возвращает `503` при таймауте SQL-запроса или в режиме PostgreSQL только для чтения.
+Проверка не записывает данных. Обе проверки выполняются без worker и MOEX. Остальные маршруты требуют `X-API-Key`
 со значением `TRADELAB_LOCAL_API_KEY` из `.env`.
 
 ### Тесты и остановка

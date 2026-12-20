@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -59,6 +60,32 @@ def test_p7_3_readiness_requires_writable_postgres(postgres_url):
         with running_server(url, port, "EXMPL"):
             assert api_request(port, "/health", api_key=None)["status"] == expected
             assert api_request(port, "/health/live", api_key=None)["status"] == 200
+
+
+def test_p7_3_liveness_responds_while_readiness_waits_for_postgres(postgres_url):
+    port = free_port()
+    with running_server(postgres_url, port, "EXMPL"), ThreadPoolExecutor(max_workers=1) as pool:
+        with psycopg.connect(postgres_url) as blocker:
+            blocker.execute("LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE")
+            readiness = pool.submit(api_request, port, "/health", api_key=None)
+
+            # Запускаем liveness, только когда PostgreSQL уже заблокировала запрос readiness.
+            waiting = (
+                "SELECT 1 FROM pg_locks WHERE relation = 'jobs'::regclass "
+                "AND mode = 'AccessShareLock' AND NOT granted "
+                "AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"
+            )
+            deadline = time.monotonic() + 3
+            while blocker.execute(waiting).fetchone() is None:
+                if readiness.done() or time.monotonic() >= deadline:
+                    pytest.fail("PostgreSQL не зафиксировала ожидание /health на таблице jobs")
+                time.sleep(0.01)
+
+            assert api_request(port, "/health/live", api_key=None)["status"] == 200
+            assert blocker.execute(waiting).fetchone(), "/health/live ответил только после завершения запроса к БД"
+            assert readiness.result(timeout=5)["status"] == 503
+
+        assert api_request(port, "/health", api_key=None)["status"] == 200
 
 
 def test_sqlite_job_transfers_and_runs_in_postgres(tmp_path, postgres_url, contract_cases):
