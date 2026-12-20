@@ -1,0 +1,11 @@
+*
+!pyproject.toml
+!uv.lock
+!src/
+!tests/
+!scripts/harness/
+!docs/api/openapi.yaml
+!docs/examples/strategy-tool-cases.json
+!docs/schemas/*.json
+**/__pycache__/
+**/*.pyc

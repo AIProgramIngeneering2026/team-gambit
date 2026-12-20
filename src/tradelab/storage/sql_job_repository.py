@@ -1,3 +1,7 @@
+import sqlite3
+
+from psycopg import Error as PostgreSQLError
+
 from tradelab.domain.job import Job, JobState
 from tradelab.domain.job_repository import JobChange
 
@@ -16,6 +20,17 @@ class SQLJobRepository:
 
     def now_epoch(self, connection) -> int:
         return self.execute(connection, self.epoch_query).fetchone()[0]
+
+    def is_ready(self) -> bool:
+        try:
+            with self.connection() as connection:
+                if not self.can_write(connection):
+                    return False
+                # Проверяем схему приёма Job без чтения записей и пробных вставок.
+                connection.execute("SELECT 1 FROM jobs, job_access, job_keys, job_creation_keys LIMIT 0")
+            return True
+        except (sqlite3.Error, PostgreSQLError):
+            return False
 
     def add(self, job: Job) -> None:
         with self.connection() as connection:

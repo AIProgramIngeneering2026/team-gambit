@@ -1,0 +1,56 @@
+x-database-url: &database-url "postgresql://tradelab:${TRADELAB_DB_PASSWORD:?Run scripts/start.sh}@db:5432/tradelab"
+
+services:
+  db:
+    image: postgres:17.7-alpine
+    environment:
+      POSTGRES_DB: tradelab
+      POSTGRES_USER: tradelab
+      POSTGRES_PASSWORD: ${TRADELAB_DB_PASSWORD:?Run scripts/start.sh}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "tradelab", "-d", "tradelab"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      target: api
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      TRADELAB_DATABASE_URL: *database-url
+      TRADELAB_API_KEYS: '{"${TRADELAB_LOCAL_API_KEY:?Run scripts/start.sh}":"local"}'
+      TRADELAB_TICKERS: ${TRADELAB_TICKERS:-EXMPL}
+      TRADELAB_INSTRUMENTS: ${TRADELAB_INSTRUMENTS:?Run scripts/start.sh}
+    ports:
+      - "127.0.0.1:${TRADELAB_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          from urllib.request import urlopen
+          urlopen("http://127.0.0.1:8000/health", timeout=5).close()
+      interval: 5s
+      timeout: 6s
+      retries: 6
+
+  tests:
+    profiles: [test]
+    build:
+      context: .
+      target: tests
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      TRADELAB_TEST_POSTGRES_DSN: *database-url
+
+volumes:
+  postgres-data:
