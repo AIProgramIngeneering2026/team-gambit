@@ -72,3 +72,18 @@ def test_failed_job_with_other_error_has_only_state_as_evidence():
 
     assert proposal["action"] == "inspect_job_failure"
     assert proposal["evidence"] == [{"field": "state", "value": "failed"}]
+
+
+def test_market_data_action_requires_market_data_evidence():
+    now = datetime.now(UTC)
+    job = Job("job-id", now).enqueue(now).fail_to_start(JobFailure("strategy_unavailable", "Fixture"), now)
+    tool = Mock(spec=AnalysisTool)
+    tool.analyze.return_value = {
+        "action": "check_market_data_source",
+        "reason": "Проверьте источник свечей.",
+        "evidence": [{"field": "state", "value": "failed"}],
+        "confidence": 0.8,
+    }
+
+    with pytest.raises(InvalidAnalysisProposal, match="^invalid_evidence$"):
+        generate_analysis_proposal(job, tool)

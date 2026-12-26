@@ -4,7 +4,11 @@ from typing import Protocol, TypedDict
 
 from .job import Job, JobState
 
-_ACTIONS = frozenset({"review_backtest_result", "check_market_data_source", "inspect_job_failure"})
+_ACTION_EVIDENCE = {
+    "review_backtest_result": ("state", "completed"),
+    "check_market_data_source": ("error_code", "market_data_unavailable"),
+    "inspect_job_failure": ("state", "failed"),
+}
 _RESPONSE_FIELDS = frozenset({"action", "reason", "evidence", "confidence"})
 
 
@@ -69,7 +73,7 @@ def _validate_proposal(response: object, context: Mapping[str, str]) -> Analysis
     if not isinstance(response, dict) or response.keys() != _RESPONSE_FIELDS:
         raise InvalidAnalysisProposal("invalid_shape")
     action = response["action"]
-    if not isinstance(action, str) or action not in _ACTIONS:
+    if not isinstance(action, str) or action not in _ACTION_EVIDENCE:
         raise InvalidAnalysisProposal("unsupported_action")
     reason = response["reason"]
     if not isinstance(reason, str) or not reason.strip():
@@ -89,5 +93,9 @@ def _validate_proposal(response: object, context: Mapping[str, str]) -> Analysis
         if not isinstance(field, str) or not isinstance(value, str) or context.get(field) != value:
             raise InvalidAnalysisProposal("invalid_evidence")
         evidence.append({"field": field, "value": value})
+
+    required_field, required_value = _ACTION_EVIDENCE[action]
+    if {"field": required_field, "value": required_value} not in evidence:
+        raise InvalidAnalysisProposal("invalid_evidence")
 
     return {"action": action, "reason": reason, "evidence": evidence, "confidence": confidence}
