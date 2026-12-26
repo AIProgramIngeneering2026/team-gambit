@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from threading import Barrier
 import time
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
@@ -17,7 +18,7 @@ from iss_fake import FakeResponse, HttpFake
 from test_http_api import api_request, free_port, job_body, run_worker, running_server, server_environment
 
 from tradelab.domain.instrument_catalog import InMemoryInstrumentCatalog
-from tradelab.domain.job import InvalidTransition, Job
+from tradelab.domain.job import InvalidTransition, Job, JobFailure
 from tradelab.domain.job_lifecycle import JobLifecycle
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
@@ -86,6 +87,48 @@ def test_p7_3_liveness_responds_while_readiness_waits_for_postgres(postgres_url)
             assert readiness.result(timeout=5)["status"] == 503
 
         assert api_request(port, "/health", api_key=None)["status"] == 200
+
+
+def test_p8_4_concurrent_proposal_and_decision_persist_one_winner(postgres_url, contract_cases):
+    ticker = contract_cases["instrument"]["ticker"]
+    port = free_port()
+    with running_server(postgres_url, port, ticker), ThreadPoolExecutor(max_workers=2) as pool:
+        created = api_request(port, "/jobs", method="POST", body=job_body(contract_cases), key="analysis-race")
+        assert created["status"] == 202
+        job_id = created["body"]["id"]
+        path = created["headers"]["Location"] + "/analysis"
+        gateway = JobGateway(postgres_url, Registry(), InMemoryInstrumentCatalog({ticker}))
+        JobLifecycle(gateway).fail_to_start(
+            job_id, JobFailure("strategy_unavailable", "Fixture: стратегия недоступна"), datetime.now(UTC)
+        )
+        analysis_start = Barrier(2, timeout=5)
+
+        def analyze():
+            analysis_start.wait()
+            return api_request(port, path, method="POST")
+
+        analyses = [pool.submit(analyze) for _ in range(2)]
+        first, second = [future.result(timeout=10) for future in analyses]
+        assert first["status"] == second["status"] == 200
+        assert first["body"] == second["body"]
+        proposal_id = first["body"]["proposal"]["id"]
+        decision_path = path + f"/{proposal_id}/decision"
+        decision_start = Barrier(2, timeout=5)
+
+        def decide(choice):
+            decision_start.wait()
+            return api_request(port, decision_path, method="PUT", body={"choice": choice, "comment": choice})
+
+        decisions = [pool.submit(decide, choice) for choice in ("accept", "reject")]
+        results = [future.result(timeout=10) for future in decisions]
+        assert sorted(result["status"] for result in results) == [200, 409]
+        winner = next(result for result in results if result["status"] == 200)
+        assert api_request(port, path)["body"] == winner["body"]
+        decision = winner["body"]["decision"]
+        retry = api_request(
+            port, decision_path, method="PUT", body={"choice": decision["choice"], "comment": decision["comment"]}
+        )
+        assert retry["status"] == 200 and retry["body"] == winner["body"]
 
 
 def test_sqlite_job_transfers_and_runs_in_postgres(tmp_path, postgres_url, contract_cases):
