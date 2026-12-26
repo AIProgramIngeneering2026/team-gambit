@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -18,10 +19,14 @@ import yaml
 
 from tradelab.domain.backtest import BacktestEngine
 from tradelab.domain.dispatcher import Dispatcher
+from tradelab.domain.instrument_catalog import InMemoryInstrumentCatalog
+from tradelab.domain.job import JobFailure
 from tradelab.domain.job_lifecycle import JobLifecycle
 from tradelab.domain.job_runner import JobRunner
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
+from tradelab.http.jobs import JobGateway
+from tradelab.storage.migrate import migrate
 from tradelab.storage.sqlite_job_repository import SQLiteJobRepository
 
 ROOT = Path(__file__).parents[2]
@@ -218,6 +223,82 @@ def test_http_error_with_empty_sqlite_matches_status_and_openapi(
     with sqlite3.connect(database) as connection:
         assert connection.execute("SELECT count(*) FROM jobs").fetchone()[0] == 0
         assert connection.execute("SELECT count(*) FROM job_keys").fetchone()[0] == 0
+
+
+def test_analysis_survives_migration_and_restart(tmp_path, monkeypatch, contract_cases):
+    database = tmp_path / "jobs.sqlite3"
+    previous_package = tmp_path / "previous_storage"
+    shutil.copytree(
+        ROOT / "src/tradelab/storage/migrations",
+        previous_package / "migrations",
+        ignore=lambda _, names: [name for name in names if name >= "007_"],
+    )
+    with monkeypatch.context() as previous_version:
+        previous_version.setattr("tradelab.storage.migrate.files", lambda package: previous_package)
+        migrate(database)
+
+    ticker = contract_cases["instrument"]["ticker"]
+    port = free_port()
+    with running_server(database, port, ticker):
+        created = api_request(port, "/jobs", method="POST", body=job_body(contract_cases), key="previous-version")
+        assert created["status"] == 202
+        job_id = created["body"]["id"]
+        job_path = created["headers"]["Location"]
+        gateway = JobGateway(database, Registry(), InMemoryInstrumentCatalog({ticker}))
+        JobLifecycle(gateway).fail_to_start(
+            job_id, JobFailure("strategy_unavailable", "Fixture: стратегия недоступна"), datetime.now(UTC)
+        )
+        before = api_request(port, job_path)
+        assert before["status"] == 200 and before["body"]["state"] == "failed"
+
+    migrate(database)
+    migrate(database)
+    analysis_path = job_path + "/analysis"
+    with running_server(database, port, ticker):
+        empty = api_request(port, analysis_path)
+        assert empty["status"] == 200
+        assert_document(empty, "JobAnalysis")
+        assert empty["body"] == {"job_id": job_id, "proposal": None, "decision": None}
+
+        body = {"choice": "accept", "comment": "  Проверю журнал.  "}
+        unknown_path = analysis_path + "/11111111-1111-4111-8111-111111111111/decision"
+        missing = api_request(port, unknown_path, method="PUT", body=body)
+        assert missing["status"] == 404
+        assert missing["body"]["error"]["code"] == "analysis_proposal_not_found"
+        assert_document(missing, "Error")
+
+        pending = api_request(port, analysis_path, method="POST")
+        assert pending["status"] == 200
+        assert_document(pending, "JobAnalysis")
+        proposal = pending["body"]["proposal"]
+        assert proposal["status"] == "pending" and pending["body"]["decision"] is None
+        assert proposal["action"] == "inspect_job_failure"
+        decision_path = analysis_path + f"/{proposal['id']}/decision"
+
+        for choice, comment in [("accept", "  "), ("accept", "x\x00y"), ("accept", "\ud800"), ("later", "Объяснение")]:
+            invalid = api_request(port, decision_path, method="PUT", body={"choice": choice, "comment": comment})
+            assert invalid["status"] == 422
+            assert_document(invalid, "Error")
+        foreign = api_request(port, decision_path, method="PUT", body=body, api_key="test-two")
+        assert foreign["status"] == 404 and foreign["body"]["error"]["code"] == "job_not_found"
+        assert api_request(port, analysis_path)["body"] == pending["body"]
+        saved = api_request(port, decision_path, method="PUT", body=body)
+        assert saved["status"] == 200
+        assert_document(saved, "JobAnalysis")
+        assert saved["body"]["proposal"]["status"] == "accepted"
+        assert saved["body"]["decision"]["choice"] == "accept"
+        assert saved["body"]["decision"]["comment"] == body["comment"]
+
+    with running_server(database, port, ticker):
+        assert api_request(port, job_path)["body"] == before["body"]
+        assert api_request(port, analysis_path)["body"] == saved["body"]
+        assert api_request(port, analysis_path, method="POST")["body"] == saved["body"]
+        assert api_request(port, decision_path, method="PUT", body=body)["body"] == saved["body"]
+        conflict = api_request(port, decision_path, method="PUT", body={**body, "comment": "Другой комментарий"})
+        assert conflict["status"] == 409
+        assert conflict["body"]["error"]["code"] == "analysis_decision_conflict"
+        assert_document(conflict, "Error")
+        assert api_request(port, analysis_path)["body"] == saved["body"]
 
 
 def test_http_flow_and_idempotency_after_restart_follow_openapi(tmp_path, contract_cases, contract_snapshot):
