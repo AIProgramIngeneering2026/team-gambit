@@ -11,9 +11,11 @@ _STATUS = {
     "malformed_request": 400, "missing_idempotency_key": 400, "invalid_idempotency_key": 400,
     "unauthorized": 401, "not_found": 404, "job_not_found": 404, "comparison_not_found": 404,
     "method_not_allowed": 405, "idempotency_key_reused": 409, "job_state_conflict": 409,
-    "result_not_ready": 409, "result_not_available": 409, "payload_too_large": 413,
+    "result_not_ready": 409, "result_not_available": 409, "job_not_analyzable": 409,
+    "payload_too_large": 413,
     "invalid_params": 422, "unknown_operation": 422, "too_many_active_jobs": 429,
-    "internal_error": 500, "invalid_market_data": 502, "market_data_unavailable": 503,
+    "internal_error": 500, "invalid_market_data": 502, "invalid_analysis_proposal": 502,
+    "market_data_unavailable": 503, "analysis_tool_timeout": 504,
 }
 
 

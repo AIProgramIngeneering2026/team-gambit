@@ -20,12 +20,14 @@ from tradelab.domain.dispatcher import Dispatcher
 from tradelab.domain.instrument_catalog import InMemoryInstrumentCatalog
 from tradelab.domain.job_lifecycle import JobLifecycle
 from tradelab.domain.job import JobFailure
+from tradelab.domain.job_analysis import AnalysisTool, MockAnalysisTool
 from tradelab.domain.job_runner import JobRunner
 from tradelab.domain.market_data import MarketDataError
 from tradelab.domain.registry import Registry
 from tradelab.domain.strategies import register_builtin_strategies
 from tradelab.http.app import create_app
 from tradelab.http.__main__ import KEY_CLEANUP_INTERVAL_SECONDS, purge_expired_keys_hourly
+from tradelab.http.errors import APIError
 from tradelab.http.jobs import JobGateway
 from tradelab.storage.migrate import migrate
 
@@ -148,6 +150,80 @@ def test_http_create_worker_result_and_restart_follow_openapi(setup, send_reques
     assert replayed["status"] == 200
     assert json.loads(replayed["body"])["state"] == "completed"
     assert replayed["headers"]["Idempotent-Replayed"] == "true"
+
+
+@pytest.fixture
+def analysis_gateway(setup):
+    gateway, snapshot, body = setup
+    tool = Mock(spec=AnalysisTool, wraps=MockAnalysisTool())
+    gateway = JobGateway(gateway.database, gateway.registry, gateway.instruments, gateway.snapshots, analysis_tool=tool)
+    return gateway, snapshot, body, tool
+
+
+def test_analysis_checks_owner_and_state_without_calling_tool(analysis_gateway, send_request):
+    gateway, _, body, tool = analysis_gateway
+    job, _ = gateway.create("client-one", "analysis", body)
+    missing_id = "22222222-2222-4222-8222-222222222222"
+    for job_id in (job.id, missing_id):
+        with pytest.raises(APIError) as error:
+            gateway.analyze_job("client-two", job_id)
+        assert (error.value.status, error.value.code) == (404, "job_not_found")
+    with pytest.raises(APIError) as error:
+        gateway.analyze_job("client-one", job.id)
+    assert (error.value.status, error.value.code) == (409, "job_not_analyzable")
+    assert send_request(create_app(gateway, KEYS), f"/jobs/{job.id}", headers=HEADERS)["status"] == 200
+    tool.analyze.assert_not_called()
+
+
+def test_completed_job_analysis_suggests_reviewing_result(analysis_gateway):
+    gateway, snapshot, body, tool = analysis_gateway
+    job, _ = gateway.create("client-one", "analysis", body)
+    now = datetime.now(UTC)
+    engine = BacktestEngine(Dispatcher(gateway.registry))
+    runner = JobRunner(lifecycle=JobLifecycle(gateway), registry=gateway.registry, engine=engine, clock=lambda: now)
+    runner.run(
+        job.id, snapshot, "worker", now,
+        lease_expires_at=now + timedelta(seconds=30), deadline_at=now + timedelta(minutes=5),
+    )
+    original = gateway.get(job.id)
+
+    proposal = gateway.analyze_job("client-one", job.id)
+
+    assert proposal["action"] == "review_backtest_result"
+    assert proposal["evidence"] == [{"field": "state", "value": "completed"}]
+    tool.analyze.assert_called_once_with({"state": "completed"})
+    assert gateway.get(job.id) == original
+
+
+def test_analysis_can_retry_after_timeout_and_invalid_answer(analysis_gateway):
+    gateway, _, body, tool = analysis_gateway
+    job, _ = gateway.create("client-one", "analysis", body)
+    now = datetime.now(UTC)
+    lifecycle = JobLifecycle(gateway)
+    lifecycle.start(
+        job.id, "worker", now, lease_expires_at=now + timedelta(seconds=30), deadline_at=now + timedelta(minutes=5)
+    )
+    original = lifecycle.fail(job.id, "worker", JobFailure("market_data_unavailable", "private provider message"), now)
+    context = {"state": "failed", "error_code": "market_data_unavailable"}
+    valid = MockAnalysisTool().analyze(context)
+    tool.analyze.side_effect = [TimeoutError("private timeout details"), {**valid, "decision": "accept"}, valid]
+
+    with pytest.raises(APIError) as timeout:
+        gateway.analyze_job("client-one", job.id)
+    assert (timeout.value.status, timeout.value.code) == (504, "analysis_tool_timeout")
+    assert "private" not in timeout.value.message
+    assert gateway.get(job.id) == original
+
+    with pytest.raises(APIError) as invalid:
+        gateway.analyze_job("client-one", job.id)
+    assert (invalid.value.status, invalid.value.code) == (502, "invalid_analysis_proposal")
+    assert invalid.value.details == {"reason": "invalid_shape"}
+    assert gateway.get(job.id) == original
+
+    assert gateway.analyze_job("client-one", job.id) == valid
+    assert valid["action"] == "check_market_data_source"
+    assert tool.analyze.call_args_list == [call(context)] * 3
+    assert gateway.get(job.id) == original
 
 
 def test_other_client_and_missing_job_have_identical_error(setup, send_request):
