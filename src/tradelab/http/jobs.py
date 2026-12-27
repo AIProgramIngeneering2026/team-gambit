@@ -4,6 +4,14 @@ from hashlib import sha256
 import json
 
 from tradelab.domain.job import JobState
+from tradelab.domain.job_analysis import (
+    AnalysisProposal,
+    AnalysisTool,
+    InvalidAnalysisProposal,
+    JobNotAnalyzable,
+    MockAnalysisTool,
+    generate_analysis_proposal,
+)
 from tradelab.domain.job_repository import InMemoryJobRepository
 from tradelab.domain.job_service import JobService
 from tradelab.storage.database import job_repository
@@ -16,12 +24,13 @@ from .validation import create_arguments, invalid
 class JobGateway:
     """HTTP-сценарий создания с владельцем и ключом в одной транзакции."""
 
-    def __init__(self, database, registry, instruments, snapshots=None):
+    def __init__(self, database, registry, instruments, snapshots=None, *, analysis_tool: AnalysisTool | None = None):
         self._storage = job_repository(database)
         self.database = self._storage.database
         self.registry = registry
         self.instruments = instruments
         self.snapshots = snapshots if snapshots is not None else {}
+        self._analysis_tool = analysis_tool if analysis_tool is not None else MockAnalysisTool()
 
     def is_ready(self) -> bool:
         return self._storage.is_ready()
@@ -114,3 +123,22 @@ class JobGateway:
             if owner is None or owner[0] != client_id:
                 raise APIError("job_not_found", "Задание не найдено")
             return self._storage.get_on_connection(connection, job_id)
+
+    def analyze_job(self, client_id: str, job_id: str) -> AnalysisProposal:
+        job = self.get_owned(client_id, job_id)
+        try:
+            return generate_analysis_proposal(job, self._analysis_tool)
+        except JobNotAnalyzable:
+            raise APIError(
+                "job_not_analyzable",
+                "Анализ доступен для завершённых бэктестов",
+                {"current_state": job.state.value},
+            ) from None
+        except TimeoutError:
+            raise APIError("analysis_tool_timeout", "Истёк срок ожидания ответа советника") from None
+        except InvalidAnalysisProposal as error:
+            raise APIError(
+                "invalid_analysis_proposal",
+                "Советник вернул недопустимое предложение",
+                {"reason": str(error)},
+            ) from None
