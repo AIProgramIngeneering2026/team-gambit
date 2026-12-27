@@ -226,6 +226,59 @@ def test_analysis_can_retry_after_timeout_and_invalid_answer(analysis_gateway):
     assert gateway.get(job.id) == original
 
 
+@pytest.mark.parametrize(
+    ("scenario", "status", "code"),
+    [
+        ("timeout", 504, "analysis_tool_timeout"),
+        ("forbidden_action", 502, "invalid_analysis_proposal"),
+        ("invented_fact", 502, "invalid_analysis_proposal"),
+        ("invalid_confidence", 502, "invalid_analysis_proposal"),
+        ("automatic_decision", 502, "invalid_analysis_proposal"),
+    ],
+)
+def test_http_analysis_rejects_bad_tool_response_and_recovers(analysis_gateway, send_request, scenario, status, code):
+    gateway, _, body, tool = analysis_gateway
+    job, _ = gateway.create("client-one", f"analysis-{scenario}", body)
+    now = datetime.now(UTC)
+    JobLifecycle(gateway).fail_to_start(job.id, JobFailure("strategy_unavailable", "private"), now)
+    original = gateway.get(job.id)
+    valid = MockAnalysisTool().analyze({"state": "failed"})
+    changes = {
+        "forbidden_action": {"action": "run_again"},
+        "invented_fact": {"evidence": [{"field": "state", "value": "failed"}, {"field": "error_code", "value": "invented"}]},
+        "invalid_confidence": {"confidence": 1.1},
+        "automatic_decision": {"decision": "accept"},
+    }
+    tool.analyze.side_effect = (
+        [TimeoutError("private timeout details"), valid]
+        if scenario == "timeout"
+        else [{**valid, **changes[scenario]}, valid]
+    )
+    app = create_app(gateway, KEYS)
+    path = f"/jobs/{job.id}/analysis"
+
+    failed = send_request(app, path, method="POST", headers={"HTTP_X_API_KEY": "test-one"})
+    assert failed["status"] == status
+    assert json.loads(failed["body"])["error"]["code"] == code
+    empty = send_request(app, path, headers={"HTTP_X_API_KEY": "test-one"})
+    assert empty["status"] == 200
+    assert json.loads(empty["body"])["proposal"] is None
+
+    recovered = send_request(app, path, method="POST", headers={"HTTP_X_API_KEY": "test-one"})
+    assert recovered["status"] == 200
+    proposal = json.loads(recovered["body"])["proposal"]
+    decision = send_request(
+        app,
+        f"{path}/{proposal['id']}/decision",
+        method="PUT",
+        body=json.dumps({"choice": "reject", "comment": "Проверю вручную"}).encode(),
+        headers={"HTTP_X_API_KEY": "test-one"},
+    )
+    assert decision["status"] == 200
+    assert tool.analyze.call_count == 2
+    assert gateway.get(job.id) == original
+
+
 def test_analysis_accept_and_reject_keep_completed_and_failed_jobs_unchanged(analysis_gateway, send_request):
     gateway, snapshot, body, tool = analysis_gateway
     completed, _ = gateway.create("client-one", "analysis-completed", body)
@@ -428,7 +481,15 @@ def test_analysis_events_link_job_and_proposal_without_request_data(analysis_gat
         body=json.dumps({"choice": "reject", "comment": "secret conflicting note"}).encode(),
         headers={"HTTP_X_API_KEY": "test-one"},
     )
-    assert (created["status"], saved["status"], conflict["status"]) == (200, 200, 409)
+    unknown_proposal = "invalid-identifier"
+    unknown = send_request(
+        app,
+        f"{path}/{unknown_proposal}/decision",
+        method="PUT",
+        body=json.dumps({"choice": "reject", "comment": "unknown"}).encode(),
+        headers={"HTTP_X_API_KEY": "test-one"},
+    )
+    assert (created["status"], saved["status"], conflict["status"], unknown["status"]) == (200, 200, 409, 404)
     events = [
         json.loads(record.getMessage())
         for record in caplog.records
@@ -442,12 +503,15 @@ def test_analysis_events_link_job_and_proposal_without_request_data(analysis_gat
     assert decision_events[0]["correlation_id"] == decision_id
     assert analysis_events[-1]["proposal_id"] == proposal["id"]
     assert decision_events[0]["proposal_id"] == proposal["id"]
-    refusal = decision_events[-1]
+    refusal = next(event for event in decision_events if event.get("error_code") == "analysis_decision_conflict")
     assert refusal["outcome"] == "failed"
     assert refusal["error_code"] == "analysis_decision_conflict"
     assert refusal["proposal_id"] == proposal["id"]
+    unknown_event = next(event for event in decision_events if event.get("error_code") == "analysis_proposal_not_found")
+    assert "proposal_id" not in unknown_event
     assert "secret operator note" not in caplog.text
     assert "hidden provider text" not in caplog.text
+    assert unknown_proposal not in caplog.text
 
 
 def test_other_client_and_missing_job_have_identical_error(setup, send_request):

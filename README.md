@@ -184,14 +184,14 @@ API использует встроенный `MockAnalysisTool`, поэтому
 git clone https://github.com/AIProgramIngeneering2026/team-gambit.git
 cd team-gambit
 uv sync --locked
-uv run --locked pytest -q tests/http/test_jobs.py -k analysis
+uv run --locked pytest -q tests/http/test_jobs.py -k 'analysis or running_and_unknown_jobs or decision_retry_after_lost_response'
 uv run --locked pytest -q tests/integration/test_http_api.py -k analysis_survives_migration
 ```
 
 Первая команда проверяет успешный и неуспешный Job, запрет анализа для выполняющегося и неизвестного Job,
 параллельное получение одного предложения, повтор решения после потери ответа и отказ при конфликте.
 Вторая команда показывает запуск HTTP API с mock после миграции и перезапуска, чтение совета и сохранённого
-решения. Для безопасного журнала можно выполнить `uv run --locked pytest -q tests/http/test_jobs.py -k analysis_events -s`.
+решения. Для безопасного журнала с видимыми JSON-событиями выполните `uv run --locked pytest -q tests/http/test_jobs.py -k analysis_events -o log_cli=true --log-cli-level=INFO`.
 В событиях `job.analysis.request` и `job.analysis.decide` совпадают `job_id` и `proposal_id`, а корреляция
 берётся из отдельного заголовка каждого запроса. В журнал не попадают комментарий оператора, тело запроса,
 тексты ошибок и ключи доступа.

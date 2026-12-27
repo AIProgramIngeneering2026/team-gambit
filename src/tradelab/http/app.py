@@ -134,11 +134,14 @@ class JobApplication:
         if method not in allowed:
             raise APIError("method_not_allowed", "Метод не поддерживается", headers=[("Allow", ", ".join(allowed))])
         _validate_job_id(job_id)
-        environ["tradelab.job_id"] = job_id
         if proposal_id is not None:
             environ["tradelab.operation"] = "job.analysis.decide"
-            environ["tradelab.proposal_id"] = proposal_id
             choice, comment = _decision_arguments(_read_json_object(environ))
+            current = self.gateway.read_analysis(client, job_id)
+            environ["tradelab.job_id"] = current["job_id"]
+            proposal = current.get("proposal")
+            if proposal is not None and proposal["id"] == proposal_id:
+                environ["tradelab.proposal_id"] = proposal_id
             document = self.gateway.decide_analysis(client, job_id, proposal_id, choice, comment)
         elif method == "POST":
             environ["tradelab.operation"] = "job.analysis.request"
