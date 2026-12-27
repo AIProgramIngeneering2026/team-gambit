@@ -16,6 +16,7 @@ from uuid import UUID
 import pytest
 
 from iss_fake import FakeResponse, HttpFake
+from test_http_api import api_request, free_port, job_body, migrate_empty_database, run_worker, running_server
 
 from tradelab.domain.backtest import InstrumentMetadata
 from tradelab.domain.backtest_types import BacktestPeriod
@@ -306,6 +307,55 @@ def test_p6_6_real_http_fake_success(moex_job, monkeypatch, contract_cases):
         f"/iss/engines/stock/markets/shares/securities/{ticker}/candles.json"
     ] * 2
     assert [parse_qs(url.query)["start"] for url in urls] == [["0"], [str(len(rows))]]
+
+
+def test_p8_analysis_preserves_moex_calls_job_and_result(tmp_path, monkeypatch, contract_cases):
+    ticker = contract_cases["instrument"]["ticker"]
+    instrument = contract_cases["instrument"]
+    database = migrate_empty_database(tmp_path, ticker)
+    rows = [
+        [
+            int(bar["volume"]), int(bar["low"]), int(bar["open"]), int(bar["close"]), int(bar["high"]),
+            f'{bar["trading_date"]} 10:00:00', f'{bar["trading_date"]} 21:00:00',
+        ]
+        for bar in contract_cases["bars"]
+    ]
+    body = json.dumps({"candles": {"columns": _COLUMNS, "data": rows}}).encode()
+    empty = json.dumps({"candles": {"columns": _COLUMNS, "data": []}}).encode()
+    port = free_port()
+
+    with HttpFake([FakeResponse(body), FakeResponse(empty)]) as fake:
+        monkeypatch.setenv("TRADELAB_MOEX_BASE_URL", fake.url)
+        with running_server(database, port, ticker):
+            created = api_request(port, "/jobs", method="POST", body=job_body(contract_cases), key="p8-moex-count")
+            assert created["status"] == 202
+            job_id = created["body"]["id"]
+            job_path = created["headers"]["Location"]
+            run_worker(database, job_id, instrument, fake.url)
+
+            before_job = api_request(port, job_path)
+            before_result = api_request(port, f"{job_path}/result")
+            assert before_job["body"]["state"] == "completed"
+            assert before_result["status"] == 200
+            requests_before_analysis = len(fake.requests)
+
+            analysis = api_request(port, f"{job_path}/analysis", method="POST")
+            assert analysis["status"] == 200
+            proposal_id = analysis["body"]["proposal"]["id"]
+            decision = api_request(
+                port,
+                f"{job_path}/analysis/{proposal_id}/decision",
+                method="PUT",
+                body={"choice": "accept", "comment": "Сверю результат"},
+            )
+            assert decision["status"] == 200
+
+            after_job = api_request(port, job_path)
+            after_result = api_request(port, f"{job_path}/result")
+
+    assert len(fake.requests) == requests_before_analysis == 2
+    assert after_job["body"] == before_job["body"]
+    assert after_result["body"] == before_result["body"]
 
 
 @pytest.mark.parametrize(("status", "headers", "expected_code"), [

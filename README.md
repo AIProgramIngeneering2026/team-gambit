@@ -186,12 +186,15 @@ cd team-gambit
 uv sync --locked
 uv run --locked pytest -q tests/http/test_jobs.py -k 'analysis or running_and_unknown_jobs or decision_retry_after_lost_response'
 uv run --locked pytest -q tests/integration/test_http_api.py -k analysis_survives_migration
+uv run --locked pytest -q tests/integration/test_moex_job.py -k p8_analysis_preserves_moex_calls_job_and_result
 ```
 
 Первая команда проверяет успешный и неуспешный Job, запрет анализа для выполняющегося и неизвестного Job,
 параллельное получение одного предложения, повтор решения после потери ответа и отказ при конфликте.
 Вторая команда показывает запуск HTTP API с mock после миграции и перезапуска, чтение совета и сохранённого
-решения. Для безопасного журнала с видимыми JSON-событиями выполните `uv run --locked pytest -q tests/http/test_jobs.py -k analysis_events -o log_cli=true --log-cli-level=INFO`.
+решения. Третья команда выполняет Job через `HttpFake`, фиксирует два запроса к MOEX, затем принимает совет
+через API и проверяет, что счётчик запросов, исходный Job и результат не изменились. Для безопасного журнала
+с видимыми JSON-событиями выполните `uv run --locked pytest -q tests/http/test_jobs.py -k analysis_events -o log_cli=true --log-cli-level=INFO`.
 В событиях `job.analysis.request` и `job.analysis.decide` совпадают `job_id` и `proposal_id`, а корреляция
 берётся из отдельного заголовка каждого запроса. В журнал не попадают комментарий оператора, тело запроса,
 тексты ошибок и ключи доступа.
