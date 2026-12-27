@@ -44,6 +44,8 @@ def test_migrations_on_empty_database_are_repeatable(tmp_path):
             ("003_job_keys.sql",),
             ("004_job_creation_keys.sql",),
             ("005_backfill_creation_keys.sql",),
+            ("007_job_analysis.sql",),
+            ("008_job_analysis_decisions.sql",),
         ]
         assert connection.execute("SELECT count(*) FROM jobs").fetchone() == (0,)
 

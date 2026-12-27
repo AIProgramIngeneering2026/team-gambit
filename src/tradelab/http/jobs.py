@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 import json
 
-from tradelab.domain.job import JobState
+from tradelab.domain.job import Job, JobState
 from tradelab.domain.job_analysis import (
     AnalysisProposal,
     AnalysisTool,
@@ -15,6 +15,7 @@ from tradelab.domain.job_analysis import (
 from tradelab.domain.job_repository import InMemoryJobRepository
 from tradelab.domain.job_service import JobService
 from tradelab.storage.database import job_repository
+from tradelab.storage.job_analysis_repository import JobAnalysis, JobAnalysisRepository
 from tradelab.storage.job_codec import dump_job, load_job
 
 from .errors import APIError
@@ -26,6 +27,7 @@ class JobGateway:
 
     def __init__(self, database, registry, instruments, snapshots=None, *, analysis_tool: AnalysisTool | None = None):
         self._storage = job_repository(database)
+        self._analysis = JobAnalysisRepository(self._storage)
         self.database = self._storage.database
         self.registry = registry
         self.instruments = instruments
@@ -125,7 +127,9 @@ class JobGateway:
             return self._storage.get_on_connection(connection, job_id)
 
     def analyze_job(self, client_id: str, job_id: str) -> AnalysisProposal:
-        job = self.get_owned(client_id, job_id)
+        return self._generate_analysis(self.get_owned(client_id, job_id))
+
+    def _generate_analysis(self, job: Job) -> AnalysisProposal:
         try:
             return generate_analysis_proposal(job, self._analysis_tool)
         except JobNotAnalyzable:
@@ -142,3 +146,25 @@ class JobGateway:
                 "Советник вернул недопустимое предложение",
                 {"reason": str(error)},
             ) from None
+
+    def read_analysis(self, client_id: str, job_id: str) -> JobAnalysis:
+        job = self.get_owned(client_id, job_id)
+        return self._analysis.read(job.id)
+
+    def request_analysis(self, client_id: str, job_id: str) -> JobAnalysis:
+        job = self.get_owned(client_id, job_id)
+        existing = self._analysis.read(job.id)
+        if existing["proposal"] is not None:
+            return existing
+        proposal = self._generate_analysis(job)
+        return self._analysis.save_proposal(job.id, proposal)
+
+    def decide_analysis(self, client_id: str, job_id: str, proposal_id: str, choice: str, comment: str) -> JobAnalysis:
+        job = self.get_owned(client_id, job_id)
+        analysis = self._analysis.save_decision(job.id, proposal_id, choice, comment)
+        proposal, decision = analysis["proposal"], analysis["decision"]
+        if proposal is None or proposal["id"] != proposal_id or decision is None:
+            raise APIError("analysis_proposal_not_found", "Предложение для задания не найдено")
+        if (decision["choice"], decision["comment"]) != (choice, comment):
+            raise APIError("analysis_decision_conflict", "Решение по предложению уже записано")
+        return analysis

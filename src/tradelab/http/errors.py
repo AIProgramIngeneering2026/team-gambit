@@ -10,7 +10,8 @@ from tradelab.domain.strategy_tool import ToolError
 _STATUS = {
     "malformed_request": 400, "missing_idempotency_key": 400, "invalid_idempotency_key": 400,
     "unauthorized": 401, "not_found": 404, "job_not_found": 404, "comparison_not_found": 404,
-    "method_not_allowed": 405, "idempotency_key_reused": 409, "job_state_conflict": 409,
+    "analysis_proposal_not_found": 404, "method_not_allowed": 405,
+    "idempotency_key_reused": 409, "job_state_conflict": 409, "analysis_decision_conflict": 409,
     "result_not_ready": 409, "result_not_available": 409, "job_not_analyzable": 409,
     "payload_too_large": 413,
     "invalid_params": 422, "unknown_operation": 422, "too_many_active_jobs": 429,

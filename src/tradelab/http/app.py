@@ -7,6 +7,7 @@ from tradelab.domain.job import JobState
 
 from .documents import job_document, result_document
 from .errors import APIError, ErrorMiddleware, json_response
+from .validation import invalid
 
 
 def _bad_constant(value):
@@ -27,6 +28,54 @@ def _object(pairs):
             raise ValueError("Повтор ключа JSON")
         result[key] = value
     return result
+
+
+def _read_json_object(environ):
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or "0")
+    except ValueError:
+        raise APIError("malformed_request", "Неверный размер тела") from None
+    if length < 0:
+        raise APIError("malformed_request", "Неверный размер тела")
+    if length > 65536:
+        raise APIError("payload_too_large", "Тело запроса превышает 64 КиБ", {"reason": "too_large"})
+    if environ.get("CONTENT_TYPE", "").split(";")[0].strip().lower() != "application/json":
+        raise APIError("malformed_request", "Нужен Content-Type application/json")
+    try:
+        raw = environ["wsgi.input"].read(length)
+        if len(raw) != length:
+            raise ValueError("Неполное тело запроса")
+        body = json.loads(
+            raw.decode("utf-8"), parse_constant=_bad_constant, parse_float=_finite_float, object_pairs_hook=_object
+        )
+        if not isinstance(body, dict):
+            raise ValueError("Нужен JSON-объект")
+    except (ValueError, UnicodeError, RecursionError):
+        raise APIError("malformed_request", "Тело должно быть корректным JSON-объектом") from None
+    return body
+
+
+def _validate_job_id(job_id):
+    try:
+        UUID(job_id)
+    except ValueError:
+        raise APIError("job_not_found", "Задание не найдено") from None
+
+
+def _decision_arguments(body):
+    if body.keys() - {"choice", "comment"}:
+        invalid("decision", "unknown_field")
+    choice = body.get("choice")
+    if choice not in ("accept", "reject"):
+        invalid("choice", "invalid_format")
+    comment = body.get("comment")
+    if not isinstance(comment, str) or not comment.strip() or "\x00" in comment:
+        invalid("comment", "invalid_format")
+    try:
+        comment.encode("utf-8")
+    except UnicodeEncodeError:
+        invalid("comment", "invalid_format")
+    return choice, comment
 
 
 class JobApplication:
@@ -59,6 +108,9 @@ class JobApplication:
             if method != "POST":
                 raise APIError("method_not_allowed", "Метод не поддерживается", headers=[("Allow", "POST")])
             return self._create(environ, start_response, client)
+        analysis = re.fullmatch(r"/jobs/([^/]+)/analysis(?:/([^/]+)/decision)?", path)
+        if analysis is not None:
+            return self._analysis(environ, start_response, client, method, *analysis.groups())
         match = re.fullmatch(r"/jobs/([^/]+)(/result)?", path)
         if match is None:
             raise APIError("not_found", "Путь не найден")
@@ -66,10 +118,7 @@ class JobApplication:
         if method != "GET":
             raise APIError("method_not_allowed", "Метод не поддерживается", headers=[("Allow", "GET")])
         job_id = match[1]
-        try:
-            UUID(job_id)
-        except ValueError:
-            raise APIError("job_not_found", "Задание не найдено") from None
+        _validate_job_id(job_id)
         job = self.gateway.get_owned(client, job_id)
         environ["tradelab.job_id"] = job.id
         if match[2] is None:
@@ -80,28 +129,26 @@ class JobApplication:
             raise APIError("result_not_available", "Результат недоступен", {"current_state": job.state.value})
         return json_response(start_response, 200, result_document(job))
 
+    def _analysis(self, environ, start_response, client, method, job_id, proposal_id):
+        allowed = ("GET", "POST") if proposal_id is None else ("PUT",)
+        if method not in allowed:
+            raise APIError("method_not_allowed", "Метод не поддерживается", headers=[("Allow", ", ".join(allowed))])
+        _validate_job_id(job_id)
+        if proposal_id is not None:
+            environ["tradelab.operation"] = "job.analysis.decide"
+            choice, comment = _decision_arguments(_read_json_object(environ))
+            document = self.gateway.decide_analysis(client, job_id, proposal_id, choice, comment)
+        elif method == "POST":
+            environ["tradelab.operation"] = "job.analysis.request"
+            document = self.gateway.request_analysis(client, job_id)
+        else:
+            environ["tradelab.operation"] = "job.analysis.read"
+            document = self.gateway.read_analysis(client, job_id)
+        environ["tradelab.job_id"] = document["job_id"]
+        return json_response(start_response, 200, document, [("Cache-Control", "no-store")])
+
     def _create(self, environ, start_response, client):
-        try:
-            length = int(environ.get("CONTENT_LENGTH") or "0")
-        except ValueError:
-            raise APIError("malformed_request", "Неверный размер тела") from None
-        if length < 0:
-            raise APIError("malformed_request", "Неверный размер тела")
-        if length > 65536:
-            raise APIError("payload_too_large", "Тело запроса превышает 64 КиБ", {"reason": "too_large"})
-        if environ.get("CONTENT_TYPE", "").split(";")[0].strip().lower() != "application/json":
-            raise APIError("malformed_request", "Нужен Content-Type application/json")
-        try:
-            raw = environ["wsgi.input"].read(length)
-            if len(raw) != length:
-                raise ValueError("Неполное тело запроса")
-            body = json.loads(
-                raw.decode("utf-8"), parse_constant=_bad_constant, parse_float=_finite_float, object_pairs_hook=_object
-            )
-            if not isinstance(body, dict):
-                raise ValueError("Нужен JSON-объект")
-        except (ValueError, UnicodeError, RecursionError):
-            raise APIError("malformed_request", "Тело должно быть корректным JSON-объектом") from None
+        body = _read_json_object(environ)
         key = environ.get("HTTP_IDEMPOTENCY_KEY")
         if key is None:
             raise APIError(

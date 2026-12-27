@@ -91,6 +91,11 @@ info:
     | 500 | `internal_error` | Непредвиденная ошибка сервера |
     | 502 | `invalid_market_data` | Поставщик ответил некорректными данными (только `POST /signal`) |
     | 503 | `market_data_unavailable` | Поставщик не ответил за отведённое время (только `POST /signal`) |
+    | 404 | `analysis_proposal_not_found` | Для Job отсутствует указанное предложение |
+    | 409 | `job_not_analyzable` | Задание не в completed или failed |
+    | 409 | `analysis_decision_conflict` | Решение уже записано с другим выбором или комментарием |
+    | 502 | `invalid_analysis_proposal` | Советник вернул недопустимый ответ |
+    | 504 | `analysis_tool_timeout` | Истёк срок ожидания ответа советника |
 
     Ошибки выполнения задания не возвращаются HTTP-кодом: задание переходит в `failed`,
     а код и описание лежат в поле `error` задания (схема `JobError`).
@@ -439,6 +444,100 @@ paths:
                   $ref: '#/components/examples/ErrorResultNotReady'
                 notAvailable:
                   $ref: '#/components/examples/ErrorResultNotAvailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /jobs/{job_id}/analysis:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+      - $ref: '#/components/parameters/CorrelationId'
+    post:
+      tags: [Jobs]
+      operationId: requestJobAnalysis
+      summary: Запросить совет по завершённому бэктесту
+      description: |
+        Запрос без тела. Сервер проверяет владельца и принимает только Job в `completed` или `failed`.
+        Для одного Job сохраняется один совет. Если совет уже есть, возвращается сохранённый результат.
+        При ошибке Tool совет не сохраняется и запрос можно повторить. Анализ не меняет исход Job.
+      responses:
+        '200':
+          $ref: '#/components/responses/JobAnalysisResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/JobNotFound'
+        '409':
+          $ref: '#/components/responses/AnalysisError'
+          description: Состояние задания не допускает анализ (`job_not_analyzable`)
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '502':
+          $ref: '#/components/responses/AnalysisError'
+          description: Советник вернул недопустимое предложение (`invalid_analysis_proposal`)
+        '504':
+          $ref: '#/components/responses/AnalysisError'
+          description: Истёк срок ожидания ответа советника (`analysis_tool_timeout`)
+    get:
+      tags: [Jobs]
+      operationId: getJobAnalysis
+      summary: Прочитать сохранённый совет и решение
+      description: |
+        Возвращает `proposal: null` и `decision: null`, если совет ещё не сохранён. Tool не вызывается.
+      responses:
+        '200':
+          $ref: '#/components/responses/JobAnalysisResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/JobNotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /jobs/{job_id}/analysis/{proposal_id}/decision:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+      - $ref: '#/components/parameters/CorrelationId'
+      - name: proposal_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    put:
+      tags: [Jobs]
+      operationId: decideJobAnalysis
+      summary: Принять или отклонить совет
+      description: |
+        Сохраняет первое решение с серверным временем. Точный повтор возвращает сохранённые данные.
+        Изменение выбора или комментария даёт конфликт. Принятие ничего не запускает и не меняет Job.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnalysisDecisionInput'
+            example:
+              choice: accept
+              comment: Сверю доступность ISS перед дальнейшими действиями.
+      responses:
+        '200':
+          $ref: '#/components/responses/JobAnalysisResult'
+        '400':
+          $ref: '#/components/responses/AnalysisError'
+          description: Тело запроса не является корректным JSON-объектом (`malformed_request`)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/AnalysisError'
+          description: Задание или указанное предложение недоступно (`job_not_found` или `analysis_proposal_not_found`)
+        '409':
+          $ref: '#/components/responses/AnalysisError'
+          description: Для предложения уже записано другое решение (`analysis_decision_conflict`)
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/AnalysisError'
+          description: Недопустимый выбор или комментарий (`invalid_params`)
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -1194,6 +1293,86 @@ components:
               items:
                 $ref: '#/components/schemas/StateTransition'
 
+    AnalysisProposal:
+      type: object
+      required: [id, status, action, reason, evidence, confidence]
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [pending, accepted, rejected]
+        action:
+          type: string
+          enum: [review_backtest_result, check_market_data_source, inspect_job_failure]
+        reason:
+          type: string
+          pattern: '\S'
+        evidence:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [field, value]
+            additionalProperties: false
+            properties:
+              field:
+                type: string
+                enum: [state, error_code]
+              value:
+                type: string
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+
+    AnalysisDecisionInput:
+      type: object
+      required: [choice, comment]
+      additionalProperties: false
+      properties:
+        choice:
+          type: string
+          enum: [accept, reject]
+        comment:
+          type: string
+          pattern: '\S'
+          description: Непустой комментарий оператора без нулевых символов.
+
+    AnalysisDecision:
+      type: object
+      required: [choice, comment, decided_at]
+      additionalProperties: false
+      properties:
+        choice:
+          type: string
+          enum: [accept, reject]
+        comment:
+          type: string
+          pattern: '\S'
+        decided_at:
+          type: string
+          format: date-time
+
+    JobAnalysis:
+      type: object
+      required: [job_id, proposal, decision]
+      additionalProperties: false
+      properties:
+        job_id:
+          type: string
+          format: uuid
+        proposal:
+          oneOf:
+            - $ref: '#/components/schemas/AnalysisProposal'
+            - type: 'null'
+        decision:
+          oneOf:
+            - $ref: '#/components/schemas/AnalysisDecision'
+            - type: 'null'
+
     JobList:
       type: object
       required: [items, next_cursor]
@@ -1572,6 +1751,11 @@ components:
         - internal_error
         - invalid_market_data
         - market_data_unavailable
+        - analysis_proposal_not_found
+        - job_not_analyzable
+        - analysis_decision_conflict
+        - invalid_analysis_proposal
+        - analysis_tool_timeout
         - rate_limited
 
     Allowed:
@@ -1629,6 +1813,42 @@ components:
               type: string
 
   responses:
+    JobAnalysisResult:
+      description: Сохранённое предложение и решение оператора
+      headers:
+        X-Correlation-ID:
+          $ref: '#/components/headers/X-Correlation-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/JobAnalysis'
+          examples:
+            pending:
+              value:
+                job_id: 8f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f
+                proposal:
+                  id: 474c97c6-841e-4bfc-a552-c22b044c0ced
+                  status: pending
+                  action: check_market_data_source
+                  reason: Проверьте источник свечей MOEX ISS.
+                  evidence:
+                    - {field: error_code, value: market_data_unavailable}
+                  confidence: 0.8
+                decision: null
+            empty:
+              value:
+                job_id: 8f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f
+                proposal: null
+                decision: null
+    AnalysisError:
+      description: Запрос анализа или решения отклонён
+      headers:
+        X-Correlation-ID:
+          $ref: '#/components/headers/X-Correlation-ID'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
     BadRequest:
       description: Запрос не разобран или нет корректного ключа идемпотентности
       headers:
