@@ -364,6 +364,39 @@ def test_decision_retry_after_lost_response_is_idempotent_and_conflict_is_safe(a
     assert json.loads(conflict["body"])["error"]["code"] == "analysis_decision_conflict"
 
 
+def test_parallel_opposite_decisions_keep_one_winner(analysis_gateway, send_request):
+    gateway, _, body, _ = analysis_gateway
+    job, _ = gateway.create("client-one", "analysis-decision-race", body)
+    now = datetime.now(UTC)
+    JobLifecycle(gateway).fail_to_start(job.id, JobFailure("strategy_unavailable", "private"), now)
+    app = create_app(gateway, KEYS)
+    path = f"/jobs/{job.id}/analysis"
+    proposal = json.loads(send_request(app, path, method="POST", headers={"HTTP_X_API_KEY": "test-one"})["body"])[
+        "proposal"
+    ]
+    decision_path = f"{path}/{proposal['id']}/decision"
+    barrier = Barrier(2)
+
+    def decide(choice):
+        barrier.wait(timeout=5)
+        return send_request(
+            app,
+            decision_path,
+            method="PUT",
+            body=json.dumps({"choice": choice, "comment": choice}).encode(),
+            headers={"HTTP_X_API_KEY": "test-one"},
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(decide, ("accept", "reject")))
+
+    assert sorted(response["status"] for response in responses) == [200, 409]
+    winner = next(response for response in responses if response["status"] == 200)
+    saved = send_request(app, path, headers={"HTTP_X_API_KEY": "test-one"})
+    assert saved["status"] == 200
+    assert json.loads(saved["body"]) == json.loads(winner["body"])
+
+
 def test_analysis_events_link_job_and_proposal_without_request_data(analysis_gateway, send_request, caplog):
     caplog.set_level(logging.INFO, logger="tradelab.events")
     gateway, _, body, _ = analysis_gateway
