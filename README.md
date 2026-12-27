@@ -174,6 +174,28 @@ HTTP API и worker выводят структурированные событ�
 по общему `job_id` и сверяйте `correlation_id` с заголовками отдельных ответов. Токены, тела запросов и тексты
 исключений в структурированные события не включаются.
 
+## Анализ завершённого Job и решение оператора
+
+API использует встроенный `MockAnalysisTool`, поэтому демонстрация не требует LLM, личных ключей или сетевого
+доступа к MOEX. После клонирования репозитория установите зафиксированные зависимости и запустите проверки
+сценария анализа:
+
+```bash
+git clone https://github.com/AIProgramIngeneering2026/team-gambit.git
+cd team-gambit
+uv sync --locked
+uv run --locked pytest -q tests/http/test_jobs.py -k analysis
+uv run --locked pytest -q tests/integration/test_http_api.py -k analysis_survives_migration
+```
+
+Первая команда проверяет успешный и неуспешный Job, запрет анализа для выполняющегося и неизвестного Job,
+параллельное получение одного предложения, повтор решения после потери ответа и отказ при конфликте.
+Вторая команда показывает запуск HTTP API с mock после миграции и перезапуска, чтение совета и сохранённого
+решения. Для безопасного журнала можно выполнить `uv run --locked pytest -q tests/http/test_jobs.py -k analysis_events -s`.
+В событиях `job.analysis.request` и `job.analysis.decide` совпадают `job_id` и `proposal_id`, а корреляция
+берётся из отдельного заголовка каждого запроса. В журнал не попадают комментарий оператора, тело запроса,
+тексты ошибок и ключи доступа.
+
 ## PostgreSQL и перенос SQLite
 
 Для запуска на серверной БД задайте `TRADELAB_DATABASE_URL` с URL PostgreSQL. API и worker читают её

@@ -59,6 +59,7 @@ class ErrorMiddleware:
                 environ.get("tradelab.operation", "http.request"),
                 correlation_id=correlation,
                 job_id=environ.get("tradelab.job_id"),
+                proposal_id=environ.get("tradelab.proposal_id"),
                 status=status,
                 outcome="failed" if status >= 400 else "success",
                 error_code=error_code,

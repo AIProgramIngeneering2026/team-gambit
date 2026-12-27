@@ -226,6 +226,197 @@ def test_analysis_can_retry_after_timeout_and_invalid_answer(analysis_gateway):
     assert gateway.get(job.id) == original
 
 
+def test_analysis_accept_and_reject_keep_completed_and_failed_jobs_unchanged(analysis_gateway, send_request):
+    gateway, snapshot, body, tool = analysis_gateway
+    completed, _ = gateway.create("client-one", "analysis-completed", body)
+    failed, _ = gateway.create("client-one", "analysis-failed", body)
+    now = datetime.now(UTC)
+    runner = JobRunner(
+        lifecycle=JobLifecycle(gateway),
+        registry=gateway.registry,
+        engine=BacktestEngine(Dispatcher(gateway.registry)),
+        clock=lambda: now,
+    )
+    runner.run(
+        completed.id,
+        snapshot,
+        "worker",
+        now,
+        lease_expires_at=now + timedelta(seconds=30),
+        deadline_at=now + timedelta(minutes=5),
+    )
+    JobLifecycle(gateway).fail_to_start(
+        failed.id, JobFailure("strategy_unavailable", "private failure details"), now
+    )
+    before = {job.id: gateway.get(job.id) for job in (completed, failed)}
+    app = create_app(gateway, KEYS)
+
+    decisions = ((completed.id, "accept"), (failed.id, "reject"))
+    for job_id, choice in decisions:
+        path = f"/jobs/{job_id}/analysis"
+        response = send_request(app, path, method="POST", headers={"HTTP_X_API_KEY": "test-one"})
+        assert response["status"] == 200
+        document = json.loads(response["body"])
+        proposal = document["proposal"]
+        saved = send_request(
+            app,
+            f"{path}/{proposal['id']}/decision",
+            method="PUT",
+            body=json.dumps({"choice": choice, "comment": f"operator-{choice}"}).encode(),
+            headers={"HTTP_X_API_KEY": "test-one"},
+        )
+        assert saved["status"] == 200
+        saved_document = json.loads(saved["body"])
+        assert saved_document["decision"]["choice"] == choice
+        assert saved_document["proposal"]["status"] == ("accepted" if choice == "accept" else "rejected")
+        assert gateway.get(job_id) == before[job_id]
+
+    assert tool.analyze.call_count == 2
+
+
+def test_running_and_unknown_jobs_are_rejected_before_tool_call(analysis_gateway, send_request):
+    gateway, _, body, tool = analysis_gateway
+    running, _ = gateway.create("client-one", "analysis-running", body)
+    now = datetime.now(UTC)
+    JobLifecycle(gateway).start(
+        running.id,
+        "worker",
+        now,
+        lease_expires_at=now + timedelta(seconds=30),
+        deadline_at=now + timedelta(minutes=5),
+    )
+    app = create_app(gateway, KEYS)
+    running_response = send_request(
+        app, f"/jobs/{running.id}/analysis", method="POST", headers={"HTTP_X_API_KEY": "test-one"}
+    )
+    unknown_response = send_request(
+        app,
+        "/jobs/22222222-2222-4222-8222-222222222222/analysis",
+        method="POST",
+        headers={"HTTP_X_API_KEY": "test-one"},
+    )
+    assert running_response["status"] == 409
+    assert json.loads(running_response["body"])["error"]["code"] == "job_not_analyzable"
+    assert unknown_response["status"] == 404
+    assert json.loads(unknown_response["body"])["error"]["code"] == "job_not_found"
+    tool.analyze.assert_not_called()
+
+
+def test_parallel_analysis_calls_tool_once_and_returns_one_proposal(analysis_gateway, send_request):
+    gateway, _, body, tool = analysis_gateway
+    job, _ = gateway.create("client-one", "analysis-parallel", body)
+    now = datetime.now(UTC)
+    JobLifecycle(gateway).fail_to_start(job.id, JobFailure("strategy_unavailable", "private"), now)
+    original = gateway.get(job.id)
+    app = create_app(gateway, KEYS)
+    barrier = Barrier(2)
+
+    def request():
+        barrier.wait(timeout=5)
+        return send_request(app, f"/jobs/{job.id}/analysis", method="POST", headers={"HTTP_X_API_KEY": "test-one"})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: request(), range(2)))
+
+    assert [response["status"] for response in responses] == [200, 200]
+    assert json.loads(responses[0]["body"]) == json.loads(responses[1]["body"])
+    assert tool.analyze.call_count == 1
+    assert gateway.get(job.id) == original
+
+
+def test_decision_retry_after_lost_response_is_idempotent_and_conflict_is_safe(analysis_gateway, send_request):
+    gateway, _, body, _ = analysis_gateway
+    job, _ = gateway.create("client-one", "analysis-decision", body)
+    now = datetime.now(UTC)
+    JobLifecycle(gateway).fail_to_start(job.id, JobFailure("strategy_unavailable", "private"), now)
+    app = create_app(gateway, KEYS)
+    path = f"/jobs/{job.id}/analysis"
+    proposal = json.loads(send_request(app, path, method="POST", headers={"HTTP_X_API_KEY": "test-one"})["body"])[
+        "proposal"
+    ]
+    decision_path = f"{path}/{proposal['id']}/decision"
+    request_body = {"choice": "accept", "comment": "Сверю журнал"}
+    first = send_request(
+        app,
+        decision_path,
+        method="PUT",
+        body=json.dumps(request_body).encode(),
+        headers={"HTTP_X_API_KEY": "test-one"},
+    )
+    retry = send_request(
+        app,
+        decision_path,
+        method="PUT",
+        body=json.dumps(request_body).encode(),
+        headers={"HTTP_X_API_KEY": "test-one"},
+    )
+    conflict = send_request(
+        app,
+        decision_path,
+        method="PUT",
+        body=json.dumps({"choice": "reject", "comment": "Другой оператор"}).encode(),
+        headers={"HTTP_X_API_KEY": "test-one"},
+    )
+    assert first["status"] == retry["status"] == 200
+    assert json.loads(first["body"]) == json.loads(retry["body"])
+    assert json.loads(first["body"])["decision"]["decided_at"] == json.loads(retry["body"])["decision"]["decided_at"]
+    assert conflict["status"] == 409
+    assert json.loads(conflict["body"])["error"]["code"] == "analysis_decision_conflict"
+
+
+def test_analysis_events_link_job_and_proposal_without_request_data(analysis_gateway, send_request, caplog):
+    caplog.set_level(logging.INFO, logger="tradelab.events")
+    gateway, _, body, _ = analysis_gateway
+    job, _ = gateway.create("client-one", "analysis-events", body)
+    now = datetime.now(UTC)
+    JobLifecycle(gateway).fail_to_start(job.id, JobFailure("strategy_unavailable", "hidden provider text"), now)
+    app = create_app(gateway, KEYS)
+    analysis_id = "11111111-1111-4111-8111-111111111111"
+    decision_id = "22222222-2222-4222-8222-222222222222"
+    path = f"/jobs/{job.id}/analysis"
+    created = send_request(
+        app,
+        path,
+        method="POST",
+        headers={"HTTP_X_API_KEY": "test-one", "HTTP_X_CORRELATION_ID": analysis_id},
+    )
+    proposal = json.loads(created["body"])["proposal"]
+    saved = send_request(
+        app,
+        f"{path}/{proposal['id']}/decision",
+        method="PUT",
+        body=json.dumps({"choice": "accept", "comment": "secret operator note"}).encode(),
+        headers={"HTTP_X_API_KEY": "test-one", "HTTP_X_CORRELATION_ID": decision_id},
+    )
+    conflict = send_request(
+        app,
+        f"{path}/{proposal['id']}/decision",
+        method="PUT",
+        body=json.dumps({"choice": "reject", "comment": "secret conflicting note"}).encode(),
+        headers={"HTTP_X_API_KEY": "test-one"},
+    )
+    assert (created["status"], saved["status"], conflict["status"]) == (200, 200, 409)
+    events = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "tradelab.events"
+        and record.getMessage().find('"job_id":') >= 0
+        and json.loads(record.getMessage()).get("job_id") == job.id
+    ]
+    analysis_events = [event for event in events if event["operation"] == "job.analysis.request"]
+    decision_events = [event for event in events if event["operation"] == "job.analysis.decide"]
+    assert analysis_events[-1]["correlation_id"] == analysis_id
+    assert decision_events[0]["correlation_id"] == decision_id
+    assert analysis_events[-1]["proposal_id"] == proposal["id"]
+    assert decision_events[0]["proposal_id"] == proposal["id"]
+    refusal = decision_events[-1]
+    assert refusal["outcome"] == "failed"
+    assert refusal["error_code"] == "analysis_decision_conflict"
+    assert refusal["proposal_id"] == proposal["id"]
+    assert "secret operator note" not in caplog.text
+    assert "hidden provider text" not in caplog.text
+
+
 def test_other_client_and_missing_job_have_identical_error(setup, send_request):
     gateway, _, body = setup
     created = send_create(send_request, gateway, body)
