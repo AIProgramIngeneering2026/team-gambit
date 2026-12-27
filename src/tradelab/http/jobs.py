@@ -153,11 +153,7 @@ class JobGateway:
 
     def request_analysis(self, client_id: str, job_id: str) -> JobAnalysis:
         job = self.get_owned(client_id, job_id)
-        existing = self._analysis.read(job.id)
-        if existing["proposal"] is not None:
-            return existing
-        proposal = self._generate_analysis(job)
-        return self._analysis.save_proposal(job.id, proposal)
+        return self._analysis.save_proposal_once(job.id, self._generate_analysis)
 
     def decide_analysis(self, client_id: str, job_id: str, proposal_id: str, choice: str, comment: str) -> JobAnalysis:
         job = self.get_owned(client_id, job_id)

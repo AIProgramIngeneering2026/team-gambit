@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TypedDict
 from uuid import uuid4
@@ -56,6 +57,29 @@ class JobAnalysisRepository:
     def save_proposal(self, job_id: str, proposal: AnalysisProposal) -> JobAnalysis:
         with self.jobs.connection() as connection:
             self.jobs.begin_write(connection)
+            self.jobs.execute(
+                connection,
+                """INSERT INTO job_analysis_proposals (id, job_id, payload)
+                   VALUES (?, ?, ?) ON CONFLICT (job_id) DO NOTHING""",
+                (str(uuid4()), job_id, json.dumps(proposal, allow_nan=False)),
+            )
+            return self._read(connection, job_id)
+
+    def save_proposal_once(self, job_id: str, create: Callable[[object], AnalysisProposal]) -> JobAnalysis:
+        """Generate and persist the first proposal while holding the Job lock.
+
+        The lock covers the check, the mock Tool call and the insert. This keeps
+        concurrent requests from invoking the external operation twice for one
+        attempt. A failed generation rolls the transaction back, so a later
+        request can retry it.
+        """
+        with self.jobs.connection() as connection:
+            self.jobs.begin_write(connection)
+            job = self.jobs.get_on_connection(connection, job_id, lock=True)
+            existing = self._read(connection, job_id)
+            if existing["proposal"] is not None:
+                return existing
+            proposal = create(job)
             self.jobs.execute(
                 connection,
                 """INSERT INTO job_analysis_proposals (id, job_id, payload)

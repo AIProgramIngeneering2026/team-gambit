@@ -137,6 +137,11 @@ class JobApplication:
         if proposal_id is not None:
             environ["tradelab.operation"] = "job.analysis.decide"
             choice, comment = _decision_arguments(_read_json_object(environ))
+            current = self.gateway.read_analysis(client, job_id)
+            environ["tradelab.job_id"] = current["job_id"]
+            proposal = current.get("proposal")
+            if proposal is not None and proposal["id"] == proposal_id:
+                environ["tradelab.proposal_id"] = proposal_id
             document = self.gateway.decide_analysis(client, job_id, proposal_id, choice, comment)
         elif method == "POST":
             environ["tradelab.operation"] = "job.analysis.request"
@@ -145,6 +150,9 @@ class JobApplication:
             environ["tradelab.operation"] = "job.analysis.read"
             document = self.gateway.read_analysis(client, job_id)
         environ["tradelab.job_id"] = document["job_id"]
+        proposal = document.get("proposal")
+        if proposal is not None:
+            environ["tradelab.proposal_id"] = proposal["id"]
         return json_response(start_response, 200, document, [("Cache-Control", "no-store")])
 
     def _create(self, environ, start_response, client):
